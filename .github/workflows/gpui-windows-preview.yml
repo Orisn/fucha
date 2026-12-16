@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Fucha GPUI Windows Preview
+
+# Only this release marker triggers the one-off preview. Ordinary GPUI or MDM
+# commits, pull requests, tags and the separate MDM release do not publish it.
+on:
+  push:
+    branches: [main]
+    paths: ['native-gpui/preview-0.1.0-release.txt']
+
+permissions: {}
+
+concurrency:
+  group: fucha-gpui-preview-0.1.0
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'Orisn/fucha'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Windows toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
+      - name: Build, package and smoke-test the exact Windows ZIP
+        shell: pwsh
+        run: ./native-gpui/tools/package-windows.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-dist')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fucha-gpui-preview-0.1.0-windows-x64
+          path: |
+            ${{ runner.temp }}/fucha-dist/Fucha-GPUI-Preview-0.1.0-windows-x64.zip
+            ${{ runner.temp }}/fucha-dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.repository == 'Orisn/fucha' && github.ref == 'refs/heads/main'
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fucha-gpui-preview-0.1.0-windows-x64
+          path: dist
+      - name: Publish this Windows-only prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=gpui-preview-0.1.0
+          asset=Fucha-GPUI-Preview-0.1.0-windows-x64.zip
+          expected_sha=$(cut -d ' ' -f 1 SHA256SUMS.txt)
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$expected_sha" "$asset" | sha256sum --strict --check -
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "This preview release already exists; not replacing it." >&2
+            exit 1
+          fi
+          cat > notes.md <<'RELEASE_NOTES'
+          **浮槎 GPUI 原生前端的 Windows x64 便携预览。** 下载 ZIP，解压后双击 `fucha-gpui.exe`，默认用模拟数据，可体验添加下载、搜索、筛选、暂停和队列。
+
+          要连接真实下载，请另行启动 MDM、开启 Automation API，再双击 `Connect-to-MDM.cmd`。Edge 仍由 MDM 原有扩展接管。本包不包含下载引擎、扩展或旧版安装器，不会替换正式版。
+
+          Windows 构建、自动化测试、解压后启动模拟和离线窗口均已通过。真实 MDM/Edge 未做验收。预览未签名，可用 `SHA256SUMS.txt` 核对 ZIP。
+          RELEASE_NOTES
+          gh release create "$tag" "$asset" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "浮槎 GPUI 0.1.0 · Windows x64 预览" \
+            --prerelease --latest=false --notes-file notes.md
+          actual_sha=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name == \"$asset\") | .digest")
+          test "$actual_sha" = "sha256:$expected_sha"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets
+
