@@ -6,16 +6,20 @@ use crate::{
     settings::Preferences,
 };
 use gpui::{
-    App, Div, Entity, FontWeight, PathPromptOptions, ScrollStrategy, UniformListScrollHandle,
-    Window, div, prelude::*, px, relative, rgb, svg, uniform_list,
+    App, Div, Entity, FocusHandle, FontWeight, PathPromptOptions, ScrollStrategy,
+    UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, svg, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable, Theme, ThemeMode,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit_assets::IconName;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 enum Page {
@@ -34,6 +38,13 @@ enum Page {
 pub struct Dashboard {
     mode: Mode,
     page: Page,
+    panel_focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    closing: bool,
+    panel_epoch: usize,
+    panel_opened_at: Option<Instant>,
+    panel_exit_from: f32,
+    draft_reduce_motion: bool,
     list: List,
     filter: Filter,
     scroll: UniformListScrollHandle,
@@ -66,6 +77,17 @@ fn hint(text: impl Into<String>, cx: &App) -> Div {
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
+}
+fn marine_primary(button: Button, enabled: bool, cx: &App) -> Button {
+    button
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(rgb(0x203b5a).into())
+                .foreground(rgb(0xffffff).into())
+                .hover(rgb(0x2d4e73).into())
+                .active(rgb(0x162c45).into()),
+        )
+        .when(enabled, |b| b.bg(rgb(0x203b5a)))
 }
 fn set(field: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
     field.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx))
@@ -105,6 +127,13 @@ impl Dashboard {
         let mut view = Self {
             mode,
             page: Page::List,
+            panel_focus: cx.focus_handle(),
+            previous_focus: None,
+            closing: false,
+            panel_epoch: 0,
+            panel_opened_at: None,
+            panel_exit_from: 1.0,
+            draft_reduce_motion: prefs.reduced_motion,
             list,
             filter: Filter::All,
             scroll: UniformListScrollHandle::default(),
@@ -152,6 +181,7 @@ impl Dashboard {
     }
     fn ready(&self) -> bool {
         !self.submitting
+            && !self.closing
             && (self.mode == Mode::Demo || (self.endpoint.is_some() && self.issue.is_none()))
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -159,6 +189,11 @@ impl Dashboard {
             return;
         }
         self.polling = true;
+        // The stable dashboard keeps its refresh button interactive; connection
+        // diagnostics and explicit retries repaint their temporary busy state.
+        if self.endpoint.is_none() {
+            cx.notify();
+        }
         let revision = self.revision;
         let task = cx.background_spawn(async { Probe::check() });
         cx.spawn(async move |weak, cx| {
@@ -170,31 +205,53 @@ impl Dashboard {
                     view.refresh(cx);
                     return;
                 }
-                view.apply_probe(probe);
-                cx.notify();
+                if view.apply_probe(probe) || view.endpoint.is_none() {
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
-    fn apply_probe(&mut self, probe: Probe) {
+    fn apply_probe(&mut self, probe: Probe) -> bool {
+        let history_changed = self.browser_history != probe.history;
         self.browser_history = probe.history;
         match probe.result {
             Ok((endpoint, list)) => {
                 let same_core = self.endpoint.as_deref() == Some(&endpoint);
                 if self.endpoint.is_some() && !same_core {
                     if matches!(self.page, Page::Confirm { .. }) {
-                        self.page = Page::List;
+                        self.reset_panel();
                     }
                     self.status = "本机核心已切换，请重新核对任务".into();
                     self.filter = Filter::All;
+                    self.top();
                 }
-                self.arrivals.observe(&self.list, &list, same_core);
-                self.endpoint = Some(Arc::new(endpoint));
-                self.issue = None;
-                self.list = list;
+                let issue_cleared = self.issue.take().is_some();
+                let list_changed = self.list != list;
+                if list_changed || !same_core {
+                    if !same_core
+                        || !self
+                            .list
+                            .downloads
+                            .iter()
+                            .map(|d| d.id)
+                            .eq(list.downloads.iter().map(|d| d.id))
+                    {
+                        self.arrivals.observe(&self.list, &list, same_core);
+                    }
+                    self.list = list;
+                }
+                if !same_core {
+                    self.endpoint = Some(Arc::new(endpoint));
+                }
+                history_changed || list_changed || issue_cleared || !same_core
             }
-            Err(issue) => self.issue = Some(issue),
+            Err(issue) => {
+                let changed = self.issue != Some(issue);
+                self.issue = Some(issue);
+                history_changed || changed
+            }
         }
     }
 
@@ -226,8 +283,8 @@ impl Dashboard {
                     self.filter = Filter::All;
                     self.top();
                 }
-                self.page = Page::List;
                 self.status = message;
+                self.close_panel(cx);
             }
             Err(e) => self.status = e,
         }
@@ -235,7 +292,7 @@ impl Dashboard {
         cx.notify();
     }
     fn add_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = Page::Add;
+        self.open_panel(Page::Add, window, cx);
         self.status.clear();
         self.later = false;
         self.category = match &self.filter {
@@ -272,7 +329,8 @@ impl Dashboard {
         self.execute(Command::Add(add), cx);
     }
     fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = Page::Settings;
+        self.draft_reduce_motion = self.prefs.reduced_motion;
+        self.open_panel(Page::Settings, window, cx);
         self.status.clear();
         set(&self.directory, &self.prefs.directory, window, cx);
         cx.notify();
@@ -281,6 +339,7 @@ impl Dashboard {
         let prefs = Preferences {
             directory: value(&self.directory, cx),
             dark: cx.theme().is_dark(),
+            reduced_motion: self.draft_reduce_motion,
         };
         if let Err(e) = check_dir(&prefs.directory) {
             self.status = e;
@@ -295,7 +354,7 @@ impl Dashboard {
             return;
         }
         self.prefs = prefs;
-        self.page = Page::List;
+        self.close_panel(cx);
         self.status = if self.mode == Mode::Live {
             "已保存原生端偏好"
         } else {
@@ -306,6 +365,7 @@ impl Dashboard {
     }
 
     fn pick_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let epoch = self.panel_epoch;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -315,6 +375,12 @@ impl Dashboard {
         cx.spawn_in(window, async move |weak, cx| {
             let result = picker.await;
             let _ = weak.update_in(cx, |view, window, cx| {
+                if view.panel_epoch != epoch
+                    || view.closing
+                    || !matches!(view.page, Page::Add | Page::Settings)
+                {
+                    return;
+                }
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(dir) = paths.first() {
@@ -333,26 +399,26 @@ impl Dashboard {
 
 mod dashboard;
 mod forms;
+mod panels;
+pub(crate) use panels::init;
 
 impl Render for Dashboard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match &self.page {
-            Page::List
-                if self.mode == Mode::Offline
-                    || (self.mode == Mode::Live && self.endpoint.is_none()) =>
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel_open = !matches!(self.page, Page::List);
+        if !panel_open {
+            if let Some(focus) = self.previous_focus.take()
+                && focus.is_rendered(window)
             {
-                self.connection(cx)
+                focus.focus(window, cx);
             }
-            Page::List => self.home(cx),
-            Page::Add => self.add_form(cx),
-            Page::Settings => self.settings_form(cx),
-            Page::Confirm {
-                action,
-                ids,
-                title,
-                detail,
-            } => self.confirm(*action, ids, title, detail, cx),
-        };
+        }
+        let body =
+            if self.mode == Mode::Offline || (self.mode == Mode::Live && self.endpoint.is_none()) {
+                self.connection(cx)
+            } else {
+                self.home(cx)
+            };
+        let panel = panel_open.then(|| self.panel(window, cx));
         let mode = match self.mode {
             Mode::Demo => "模拟模式 · 不会下载或写入磁盘",
             Mode::Offline => "离线预览 · 不会连接本机核心",
@@ -361,6 +427,7 @@ impl Render for Dashboard {
             Mode::Live => "已连接本机 MDM",
         };
         col()
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -396,6 +463,7 @@ impl Render for Dashboard {
                         )
                     }),
             )
+            .children(panel)
     }
 }
 

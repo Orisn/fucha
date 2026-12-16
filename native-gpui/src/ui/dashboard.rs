@@ -35,37 +35,76 @@ pub(super) fn brand(cx: &App) -> Div {
 }
 
 impl Dashboard {
-    fn nav(&self, id: String, filter: Filter, icon: IconName, cx: &mut Context<Self>) -> Button {
-        let count = self
-            .list
-            .downloads
-            .iter()
-            .filter(|d| filter.matches(d, &self.arrivals))
-            .count();
+    fn nav(
+        &self,
+        id: String,
+        filter: Filter,
+        icon: IconName,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> Button {
         let active = filter == self.filter;
+        let accent = if cx.theme().is_dark() {
+            rgb(0x9bc4f7)
+        } else {
+            rgb(0x234f80)
+        };
+        let wash = if cx.theme().is_dark() {
+            rgb(0x293b52)
+        } else {
+            rgb(0xe7effa)
+        };
+        let press = if cx.theme().is_dark() {
+            rgb(0x344b65)
+        } else {
+            rgb(0xd6e4f7)
+        };
+        let subdued = cx.theme().muted_foreground;
+        let label = filter.label(&self.list).to_string();
         Button::new(id.clone())
             .debug_selector(move || id)
             .ghost()
             .small()
             .w_full()
-            .justify_start()
-            .icon(icon)
-            .when(active, |b| {
-                b.bg(cx.theme().sidebar_accent)
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .label(format!("{}   {count}", filter.label(&self.list)))
+            .rounded(px(9.))
+            .selected(active)
+            .aria_selected(active)
+            .accessibility_label(format!("{label}，{count} 项"))
+            .active(move |s| s.bg(press))
+            .when(active, |b| b.bg(wash).text_color(accent))
+            .child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_shrink_0().child(icon))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active { accent.into() } else { subdued })
+                            .child(count.to_string()),
+                    ),
+            )
             .on_click(cx.listener(move |v, _, _, cx| {
-                v.filter = filter.clone();
-                v.top();
-                cx.notify();
+                if v.filter != filter {
+                    v.filter = filter.clone();
+                    v.top();
+                    cx.notify();
+                }
             }))
     }
-    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn sidebar(&self, counts: &Counts, cx: &mut Context<Self>) -> Div {
         let mut nav = col().flex_shrink_0().gap_1().child(self.nav(
             "all".into(),
             Filter::All,
             IconName::Inbox,
+            self.list.downloads.len(),
             cx,
         ));
         for s in Status::ALL {
@@ -76,7 +115,13 @@ impl Dashboard {
                 Status::Complete => IconName::CircleCheck,
                 _ => IconName::CircleAlert,
             };
-            nav = nav.child(self.nav(format!("status-{s:?}"), Filter::Status(s), icon, cx));
+            nav = nav.child(self.nav(
+                format!("status-{s:?}"),
+                Filter::Status(s),
+                icon,
+                counts.status(s),
+                cx,
+            ));
         }
         if !self.list.categories.is_empty() {
             nav = nav.child(hint("分类", cx).px_2().pt_4().pb_1());
@@ -85,6 +130,7 @@ impl Dashboard {
                     format!("cat-{}", cat.key),
                     Filter::Category(cat.key.clone()),
                     IconName::Folder,
+                    counts.category(&cat.key),
                     cx,
                 ));
             }
@@ -166,7 +212,7 @@ impl Dashboard {
                             .ghost()
                             .icon(IconName::RefreshCw)
                             .tooltip("刷新列表")
-                            .disabled(self.polling || self.submitting)
+                            .disabled(self.submitting)
                             .on_click(cx.listener(|v, _, _, cx| {
                                 if v.mode == Mode::Demo {
                                     v.status = "模拟列表已刷新".into();
@@ -178,15 +224,9 @@ impl Dashboard {
                     ),
             )
     }
-    fn stats(&self, cx: &App) -> Div {
+    fn stats(&self, counts: &Counts, cx: &App) -> Div {
         let list = &self.list;
-        let count = |s| {
-            list.downloads
-                .iter()
-                .filter(|d| d.status == s)
-                .count()
-                .to_string()
-        };
+        let count = |s| counts.status(s).to_string();
         let entries = [
             ("当前速度", speed(list.speed), IconName::ArrowDown),
             ("下载中", count(Status::Downloading), IconName::LoaderCircle),
@@ -248,15 +288,18 @@ impl Dashboard {
                     .ghost()
                     .label(label)
                     .disabled(!self.ready() || ids.is_empty())
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, w, cx| {
                         if action == Action::Remove {
-                            v.page = Page::Confirm {
-                                action,
-                                ids: ids.clone(),
-                                title: format!("共 {} 条已完成记录", ids.len()),
-                                detail: "包含当前筛选范围以外的已完成任务。".into(),
-                            };
-                            cx.notify();
+                            v.open_panel(
+                                Page::Confirm {
+                                    action,
+                                    ids: ids.clone(),
+                                    title: format!("共 {} 条已完成记录", ids.len()),
+                                    detail: "包含当前筛选范围以外的已完成任务。".into(),
+                                },
+                                w,
+                                cx,
+                            );
                         } else {
                             v.execute(Command::Act(action, ids.clone()), cx);
                         }
@@ -266,6 +309,7 @@ impl Dashboard {
         result
     }
     pub(super) fn home(&self, cx: &mut Context<Self>) -> Div {
+        let counts = Counts::of(&self.list);
         let search = value(&self.search, cx);
         let indices = self.filter.indices(&self.list, &search, &self.arrivals);
         let header = row()
@@ -318,9 +362,8 @@ impl Dashboard {
                 ),
             )
             .child(
-                Button::new("add")
+                marine_primary(Button::new("add"), self.ready(), cx)
                     .debug_selector(|| "add".into())
-                    .primary()
                     .icon(IconName::Plus)
                     .label("添加下载")
                     .disabled(!self.ready())
@@ -391,7 +434,7 @@ impl Dashboard {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(self.sidebar(cx))
+            .child(self.sidebar(&counts, cx))
             .child(
                 col().h_full().flex_1().min_w_0().child(header).child(
                     col()
@@ -408,14 +451,14 @@ impl Dashboard {
                                     .child(format!("{} · 暂停操作，正在自动重试", issue.title())),
                             )
                         })
-                        .child(self.stats(cx))
+                        .child(self.stats(&counts, cx))
                         .child(self.batch(cx))
                         .child(table),
                 ),
             )
     }
 
-    fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> Div {
+    fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = d.id;
         let progress = d.progress();
         let tint = match d.status {
@@ -508,19 +551,23 @@ impl Dashboard {
                         "请先暂停任务"
                     })
                     .disabled(!self.ready() || !action.available(d.status))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.page = Page::Confirm {
-                            action,
-                            ids: vec![id],
-                            title: file.clone(),
-                            detail: path.clone(),
-                        };
-                        cx.notify();
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_panel(
+                            Page::Confirm {
+                                action,
+                                ids: vec![id],
+                                title: file.clone(),
+                                detail: path.clone(),
+                            },
+                            w,
+                            cx,
+                        );
                     })),
             );
         }
         row()
-            .h(px(76.))
+            .id(("download-row", id))
+            .h(px(70.))
             .w_full()
             .gap_3()
             .px_4()

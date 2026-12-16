@@ -32,6 +32,7 @@ fn main() {
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             gpui_component::init(cx);
+            ui::init(cx);
             gpui_component::set_locale("zh-CN");
             if prefs.dark {
                 Theme::change(ThemeMode::Dark, None, cx);

@@ -1,41 +1,60 @@
 use super::*;
 
-fn panel(title: &'static str, subtitle: &str, fields: Div, buttons: Div, cx: &App) -> Div {
-    col().flex_1().min_h_0().child(
-        col()
-            .id("form-scroll")
-            .flex_1()
-            .overflow_y_scroll()
-            .items_center()
-            .py_8()
-            .px_6()
-            .child(
-                col()
-                    .w_full()
-                    .max_w(px(610.))
-                    .gap_5()
-                    .child(
-                        col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(hint(subtitle, cx)),
-                    )
-                    .child(fields)
-                    .child(
-                        row()
-                            .justify_end()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .pt_4()
-                            .child(buttons),
-                    ),
-            ),
-    )
+fn panel(
+    title: &'static str,
+    subtitle: &str,
+    fields: Div,
+    buttons: Div,
+    status: &str,
+    close: Button,
+    cx: &App,
+) -> Div {
+    col()
+        .size_full()
+        .child(
+            row()
+                .flex_shrink_0()
+                .px_6()
+                .py_5()
+                .gap_4()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(hint(subtitle, cx)),
+                )
+                .child(close),
+        )
+        .child(
+            col()
+                .id("form-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .py_5()
+                .px_6()
+                .child(fields),
+        )
+        .child(
+            col()
+                .gap_2()
+                .flex_shrink_0()
+                .px_6()
+                .py_4()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .when(!status.is_empty(), |el| el.child(hint(status, cx)))
+                .child(row().justify_end().child(buttons)),
+        )
 }
 
 fn group(title: &'static str, ctrl: impl IntoElement) -> Div {
@@ -51,12 +70,19 @@ impl Dashboard {
             .debug_selector(|| "cancel".into())
             .label("取消")
             .disabled(self.submitting)
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.page = Page::List;
-                v.status.clear();
-                cx.notify();
-            }))
+            .on_click(cx.listener(|v, _, w, cx| v.cancel_panel(w, cx)))
     }
+    fn panel_close(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("dismiss-panel")
+            .small()
+            .ghost()
+            .icon(IconName::Close)
+            .accessibility_label("关闭面板")
+            .tooltip("关闭面板 (Esc)")
+            .disabled(self.submitting || self.closing)
+            .on_click(cx.listener(|v, _, w, cx| v.cancel_panel(w, cx)))
+    }
+
     fn dir_field(&self, cx: &mut Context<Self>) -> Div {
         group(
             "保存目录",
@@ -114,6 +140,30 @@ impl Dashboard {
                             })),
                     ),
             ))
+            .child(group(
+                "界面动效",
+                col()
+                    .gap_2()
+                    .child(
+                        row().gap_2().children(
+                            [(false, "柔和过渡"), (true, "减少动态效果")]
+                                .into_iter()
+                                .map(|(reduce, label)| {
+                                    Button::new(label)
+                                        .label(label)
+                                        .small()
+                                        .toggled(self.draft_reduce_motion == reduce)
+                                        .debug_selector(move || format!("motion-{reduce}"))
+                                        .when(self.draft_reduce_motion == reduce, |el| el.primary())
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.draft_reduce_motion = reduce;
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
+                    )
+                    .child(hint("减少动态效果时，面板即时打开和关闭。", cx)),
+            ))
             .when(self.mode == Mode::Live, |el| {
                 let state = self.issue.map(Issue::title).unwrap_or_else(|| {
                     if self.endpoint.is_some() {
@@ -142,29 +192,23 @@ impl Dashboard {
             .child(
                 Button::new("prefs-back")
                     .label("取消")
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        Theme::change(
-                            if v.prefs.dark {
-                                ThemeMode::Dark
-                            } else {
-                                ThemeMode::Light
-                            },
-                            Some(w),
-                            cx,
-                        );
-                        v.page = Page::List;
-                        v.status.clear();
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|v, _, w, cx| v.cancel_panel(w, cx))),
             )
             .child(
-                Button::new("prefs-save")
+                marine_primary(Button::new("prefs-save"), !self.closing, cx)
                     .debug_selector(|| "prefs-save".into())
-                    .primary()
                     .label("保存偏好")
                     .on_click(cx.listener(|v, _, _, cx| v.save(cx))),
             );
-        panel("设置", "原生端偏好", fields, actions, cx)
+        panel(
+            "设置",
+            "原生端偏好",
+            fields,
+            actions,
+            &self.status,
+            self.panel_close(cx),
+            cx,
+        )
     }
     pub(super) fn add_form(&self, cx: &mut Context<Self>) -> Div {
         let categories = row()
@@ -229,9 +273,8 @@ impl Dashboard {
             ))
             .when_some(self.issue, |el, issue| el.child(hint(issue.guidance(), cx)));
         let buttons = row().gap_2().child(self.back(cx)).child(
-            Button::new("submit")
+            marine_primary(Button::new("submit"), self.ready(), cx)
                 .debug_selector(|| "submit".to_string())
-                .primary()
                 .disabled(!self.ready())
                 .label(if self.mode == Mode::Demo {
                     "添加模拟任务"
@@ -244,9 +287,11 @@ impl Dashboard {
         );
         panel(
             "添加下载",
-            "支持 HTTP、HTTPS、FTP 和磁力链接。只有下载地址必填。",
+            "支持 HTTP、HTTPS、FTP 和磁力链接。",
             fields,
             buttons,
+            &self.status,
+            self.panel_close(cx),
             cx,
         )
     }
@@ -300,6 +345,8 @@ impl Dashboard {
             },
             fields,
             buttons,
+            &self.status,
+            self.panel_close(cx),
             cx,
         )
     }

@@ -52,7 +52,7 @@ impl EdgeHistory {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct BrowserHistory {
     pub edge: EdgeHistory,
     pub browsers: Vec<String>,

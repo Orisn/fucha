@@ -1,7 +1,7 @@
 //! Wire shapes from crates/ipc/src/{lib,api}.rs. This client has no authority to
 //! change MDM settings, start a daemon, enable the API, or request remote control.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,7 +23,7 @@ impl Mode {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 pub struct List {
     pub downloads: Vec<Download>,
     pub speed: u64,
@@ -34,7 +34,7 @@ pub struct List {
     pub queues: Vec<Queue>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 pub struct Category {
     pub key: String,
     pub name: String,
@@ -58,7 +58,7 @@ impl Category {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 pub struct Queue {
     pub name: String,
     pub running: bool,
@@ -75,7 +75,7 @@ impl Queue {
     }
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
     Queued,
     Downloading,
@@ -112,7 +112,7 @@ impl Status {
         }
     }
 }
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, PartialEq, Eq)]
 pub struct Download {
     pub id: u64,
     pub file: String,
@@ -171,6 +171,29 @@ impl Arrivals {
     }
     pub fn count(&self) -> usize {
         self.0.len()
+    }
+}
+
+/// Sidebar and summary counts in a single traversal, including custom categories.
+#[derive(Default)]
+pub struct Counts<'a> {
+    by_status: HashMap<Status, usize>,
+    by_category: HashMap<&'a str, usize>,
+}
+impl<'a> Counts<'a> {
+    pub fn of(list: &'a List) -> Self {
+        let mut counts = Self::default();
+        for item in &list.downloads {
+            *counts.by_status.entry(item.status).or_default() += 1;
+            *counts.by_category.entry(&item.category).or_default() += 1;
+        }
+        counts
+    }
+    pub fn status(&self, s: Status) -> usize {
+        self.by_status.get(&s).copied().unwrap_or(0)
+    }
+    pub fn category(&self, c: &str) -> usize {
+        self.by_category.get(c).copied().unwrap_or(0)
     }
 }
 

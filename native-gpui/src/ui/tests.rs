@@ -3,7 +3,11 @@ use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
 use gpui_component::Root;
 
 fn mount(cx: &mut TestAppContext, mode: Mode) -> (Entity<Dashboard>, &mut VisualTestContext) {
-    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        init(cx);
+        cx.set_reduce_motion(true);
+    });
     let mut dashboard = None;
     let (_, window) = cx.add_window_view(|w, cx| {
         let view = cx.new(|cx| Dashboard::new(mode, Preferences::default(), String::new(), w, cx));
@@ -171,4 +175,84 @@ fn diagnostics_separate_explicit_api_off_and_edge_history(cx: &mut TestAppContex
     assert!(cx.debug_bounds("add").is_some());
     click(cx, "settings");
     assert!(cx.debug_bounds("edge-history").is_some());
+}
+
+#[gpui::test]
+fn escape_restores_list_query_and_focus_without_recreating_it(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    let (view, cx) = mount(cx, Mode::Demo);
+    view.update_in(cx, |v, w, cx| {
+        set(&v.search, "studio", w, cx);
+        v.search.update(cx, |input, cx| input.focus(w, cx));
+        v.add_page(w, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("panel-surface").is_some());
+    assert!(cx.debug_bounds("toggle-2").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("panel-surface").is_none());
+    assert!(cx.debug_bounds("toggle-2").is_some());
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert_eq!(value(&v.search, cx), "studio");
+        assert!(v.search.read(cx).focus_handle(cx).is_focused(w));
+    });
+}
+
+#[gpui::test]
+fn reduced_motion_can_be_saved_and_identical_snapshots_are_quiet(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    click(cx, "settings");
+    click(cx, "motion-true");
+    click(cx, "prefs-save");
+    assert!(cx.debug_bounds("panel-surface").is_none());
+    view.update_in(cx, |v, _, _| {
+        assert!(v.prefs.reduced_motion);
+        assert!(v.apply_probe(paired("fake", demo::fixture())));
+        assert!(!v.apply_probe(paired("fake", demo::fixture())));
+        let mut next = demo::fixture();
+        demo::tick(&mut next);
+        assert!(v.apply_probe(paired("fake", next)));
+        assert_eq!(v.arrivals.count(), 0);
+    });
+}
+
+#[gpui::test]
+fn panel_settles_then_leaves_and_retains_list(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    let clock = cx.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        cx.background_executor().clone()
+    });
+    click(cx, "add");
+    let first = cx.debug_bounds("panel-surface").unwrap();
+    clock.advance_clock(Duration::from_millis(80));
+    cx.update(|w, cx| {
+        w.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+    let middle = cx.debug_bounds("panel-surface").unwrap();
+    assert!(middle.origin.x < first.origin.x, "{first:?} -> {middle:?}");
+    clock.advance_clock(Duration::from_millis(150));
+    cx.update(|w, cx| {
+        w.simulate_next_frame(cx);
+    });
+    cx.run_until_parked();
+    let settled = cx.debug_bounds("panel-surface").unwrap();
+    assert!(
+        settled.origin.x < middle.origin.x,
+        "{middle:?} -> {settled:?}"
+    );
+    click(cx, "settings");
+    view.read_with(cx, |v, _| assert!(matches!(v.page, Page::Add)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("panel-surface").is_some());
+    view.read_with(cx, |v, _| assert!(v.closing));
+    clock.advance_clock(Duration::from_millis(160));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("panel-surface").is_none());
+    assert!(cx.debug_bounds("toggle-1").is_some());
 }

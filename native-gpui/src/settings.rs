@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub struct Preferences {
     pub directory: String,
     pub dark: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 fn file() -> Option<PathBuf> {
