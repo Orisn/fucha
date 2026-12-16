@@ -1,0 +1,344 @@
+use super::*;
+
+fn panel(title: &'static str, subtitle: &str, fields: Div, buttons: Div, cx: &App) -> Div {
+    col().flex_1().min_h_0().child(
+        col()
+            .id("form-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .items_center()
+            .py_8()
+            .px_6()
+            .child(
+                col()
+                    .w_full()
+                    .max_w(px(610.))
+                    .gap_5()
+                    .child(
+                        col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(hint(subtitle, cx)),
+                    )
+                    .child(fields)
+                    .child(
+                        row()
+                            .justify_end()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .pt_4()
+                            .child(buttons),
+                    ),
+            ),
+    )
+}
+
+fn group(title: &'static str, ctrl: impl IntoElement) -> Div {
+    col()
+        .gap_2()
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+        .child(ctrl)
+}
+
+impl Dashboard {
+    fn back(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("cancel")
+            .debug_selector(|| "cancel".into())
+            .label("取消")
+            .disabled(self.submitting)
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.page = Page::List;
+                v.status.clear();
+                cx.notify();
+            }))
+    }
+    fn dir_field(&self, cx: &mut Context<Self>) -> Div {
+        group(
+            "保存目录",
+            row()
+                .gap_2()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.directory)
+                            .cleanable(true)
+                            .disabled(self.submitting),
+                    ),
+                )
+                .when(self.mode == Mode::Live, |line| {
+                    line.child(
+                        Button::new("choose")
+                            .icon(IconName::FolderOpen)
+                            .label("选择")
+                            .disabled(self.submitting)
+                            .on_click(cx.listener(|v, _, w, cx| v.pick_dir(w, cx))),
+                    )
+                }),
+        )
+    }
+    pub(super) fn settings_form(&self, cx: &mut Context<Self>) -> Div {
+        let browsers = if self.mode != Mode::Live {
+            "模拟模式不读取浏览器接管记录".into()
+        } else if self.browsers.is_empty() {
+            "未发现接管记录".into()
+        } else {
+            self.browsers.join(" · ")
+        };
+        let dark = cx.theme().is_dark();
+        let fields = col()
+            .gap_5()
+            .child(self.dir_field(cx))
+            .child(hint(
+                "仅在原生端新建任务时预填此目录。留空时按下载核心的分类规则保存。",
+                cx,
+            ))
+            .child(group(
+                "外观",
+                row()
+                    .gap_2()
+                    .child(
+                        Button::new("theme-light")
+                            .label("浅色")
+                            .icon(IconName::Sun)
+                            .when(!dark, |b| b.primary())
+                            .on_click(cx.listener(|_, _, w, cx| {
+                                Theme::change(ThemeMode::Light, Some(w), cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("theme-dark")
+                            .label("深色")
+                            .icon(IconName::Moon)
+                            .when(dark, |b| b.primary())
+                            .on_click(cx.listener(|_, _, w, cx| {
+                                Theme::change(ThemeMode::Dark, Some(w), cx);
+                                cx.notify();
+                            })),
+                    ),
+            ))
+            .child(group("浏览器接管记录", hint(browsers, cx)))
+            .child(hint(
+                "浮槎原生端不会启动或重启下载核心，也不会更改 MDM 设置。",
+                cx,
+            ));
+        let actions = row()
+            .gap_2()
+            .child(
+                Button::new("prefs-back")
+                    .label("取消")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        Theme::change(
+                            if v.prefs.dark {
+                                ThemeMode::Dark
+                            } else {
+                                ThemeMode::Light
+                            },
+                            Some(w),
+                            cx,
+                        );
+                        v.page = Page::List;
+                        v.status.clear();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("prefs-save")
+                    .debug_selector(|| "prefs-save".into())
+                    .primary()
+                    .label("保存偏好")
+                    .on_click(cx.listener(|v, _, _, cx| v.save(cx))),
+            );
+        panel("设置", "原生端偏好", fields, actions, cx)
+    }
+    pub(super) fn add_form(&self, cx: &mut Context<Self>) -> Div {
+        let categories = row()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("auto")
+                    .label("自动识别")
+                    .small()
+                    .disabled(self.submitting)
+                    .when(self.category.is_none(), |b| b.primary())
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.category = None;
+                        cx.notify();
+                    })),
+            )
+            .children(self.list.categories.iter().enumerate().map(|(i, cat)| {
+                let key = cat.key.clone();
+                Button::new(("choice", i))
+                    .small()
+                    .label(cat.label().to_owned())
+                    .disabled(self.submitting)
+                    .when(self.category.as_ref() == Some(&key), |b| b.primary())
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.category = Some(key.clone());
+                        cx.notify();
+                    }))
+            }));
+        let fields = col()
+            .gap_4()
+            .child(group(
+                "下载地址",
+                Input::new(&self.url)
+                    .cleanable(true)
+                    .disabled(self.submitting),
+            ))
+            .child(group(
+                "另存为",
+                Input::new(&self.name)
+                    .cleanable(true)
+                    .disabled(self.submitting),
+            ))
+            .child(self.dir_field(cx))
+            .child(group("分类", categories))
+            .child(group(
+                "开始时间",
+                row().gap_2().children(
+                    [(false, "立即下载"), (true, "稍后下载 · 加入主队列")]
+                        .into_iter()
+                        .map(|(later, title)| {
+                            Button::new(title)
+                                .label(title)
+                                .small()
+                                .disabled(self.submitting)
+                                .when(later == self.later, |b| b.primary())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.later = later;
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+            ))
+            .when_some(self.error.clone(), |el, error| el.child(hint(error, cx)));
+        let buttons = row().gap_2().child(self.back(cx)).child(
+            Button::new("submit")
+                .debug_selector(|| "submit".to_string())
+                .primary()
+                .disabled(!self.ready())
+                .label(if self.mode == Mode::Demo {
+                    "添加模拟任务"
+                } else if self.later {
+                    "加入队列"
+                } else {
+                    "开始下载"
+                })
+                .on_click(cx.listener(|v, _, w, cx| v.submit_add(w, cx))),
+        );
+        panel(
+            "添加下载",
+            "支持 HTTP、HTTPS、FTP 和磁力链接。只有下载地址必填。",
+            fields,
+            buttons,
+            cx,
+        )
+    }
+    pub(super) fn confirm(
+        &self,
+        action: Action,
+        ids: &[u64],
+        title: &str,
+        detail: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let valid = ids.iter().all(|id| {
+            self.list
+                .downloads
+                .iter()
+                .any(|d| d.id == *id && action.available(d.status))
+        });
+        let ids = ids.to_vec();
+        let fields = col()
+            .gap_3()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .child(div().child(detail.to_owned()))
+            .when(!self.ready() || !valid, |el| {
+                el.child(hint("任务状态已改变或正在等待核心响应。", cx))
+            });
+        let buttons =
+            row().gap_2().child(self.back(cx)).child(
+                Button::new("confirm")
+                    .debug_selector(|| "confirm".into())
+                    .danger()
+                    .disabled(!self.ready() || !valid)
+                    .label(if action == Action::Delete {
+                        "确认删除文件"
+                    } else {
+                        "确认移除记录"
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.execute(Command::Act(action, ids.clone()), cx)
+                    })),
+            );
+        panel(
+            action.label(),
+            if action == Action::Delete {
+                "同时从磁盘删除文件，此操作不可撤销。"
+            } else {
+                "仅从下载列表移除，磁盘上的文件不会删除。"
+            },
+            fields,
+            buttons,
+            cx,
+        )
+    }
+    pub(super) fn connection(&self, cx: &mut Context<Self>) -> Div {
+        let offline = self.mode == Mode::Offline;
+        let message = self.error.clone().unwrap_or_else(|| {
+            if offline {
+                "这是离线预览，不会访问任何本机核心。"
+            } else {
+                "正在查找本机下载核心…"
+            }
+            .into()
+        });
+        col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .child(super::dashboard::brand(cx))
+            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(
+                if offline || self.error.is_some() {
+                    "尚未连接下载核心"
+                } else {
+                    "正在连接…"
+                },
+            ))
+            .child(hint(message, cx))
+            .when(offline, |el| {
+                el.child(
+                    Button::new("demo")
+                        .debug_selector(|| "demo".into())
+                        .primary()
+                        .label("进入模拟模式")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.mode = Mode::Demo;
+                            v.list = demo::fixture();
+                            v.next_id = v.list.downloads.len() as u64 + 1;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!offline, |el| {
+                el.child(
+                    Button::new("retry")
+                        .icon(IconName::RefreshCw)
+                        .label("立即重试")
+                        .disabled(self.polling)
+                        .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
+                )
+                .child(hint("核心启动且自动化 API 开启后将自动连接。", cx))
+            })
+    }
+}
