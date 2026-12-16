@@ -40,7 +40,7 @@ impl Dashboard {
             .list
             .downloads
             .iter()
-            .filter(|d| filter.matches(d))
+            .filter(|d| filter.matches(d, &self.arrivals))
             .count();
         let active = filter == self.filter;
         Button::new(id.clone())
@@ -267,7 +267,7 @@ impl Dashboard {
     }
     pub(super) fn home(&self, cx: &mut Context<Self>) -> Div {
         let search = value(&self.search, cx);
-        let indices = self.filter.indices(&self.list, &search);
+        let indices = self.filter.indices(&self.list, &search, &self.arrivals);
         let header = row()
             .px_5()
             .py_4()
@@ -294,6 +294,22 @@ impl Dashboard {
                         cx,
                     )),
             )
+            .when(self.arrivals.count() > 0, |el| {
+                el.child(
+                    Button::new("recent")
+                        .debug_selector(|| "recent".into())
+                        .small()
+                        .when(self.filter == Filter::Recent, |b| b.primary())
+                        .label(format!("本次新增 {}", self.arrivals.count()))
+                        .tooltip("查看与当前 MDM 连接后新增的任务")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.filter = Filter::Recent;
+                            set(&v.search, "", w, cx);
+                            v.top();
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div().w(px(230.)).child(
                     Input::new(&self.search)
@@ -384,12 +400,12 @@ impl Dashboard {
                         .px_5()
                         .py_4()
                         .gap_3()
-                        .when_some(self.error.clone(), |el, e| {
+                        .when_some(self.issue, |el, issue| {
                             el.child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().danger)
-                                    .child(format!("{e} · 列表可能已过期，已暂停操作")),
+                                    .child(format!("{} · 暂停操作，正在自动重试", issue.title())),
                             )
                         })
                         .child(self.stats(cx))

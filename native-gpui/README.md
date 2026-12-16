@@ -37,3 +37,9 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 
 依赖：[GPUI 0.3.0](https://docs.rs/gpui/0.3.0/gpui/) · [上游实现](https://github.com/zed-industries/gpui) · [GPUI Component 1.0](https://docs.rs/gpui-component/1.0.0/gpui_component/)。
 许可沿用仓库 GPL-3.0-or-later；图标由 gpui-kit-assets 提供，分发二进制时请保留依赖的许可声明。
+
+### Microsoft Edge 与浮槎
+
+继续使用 MDM 原有的 Edge 扩展。启动 MDM，再用浮槎的 `--live` 模式连接同一实例。连接页会区分「未找到 MDM」「连不上 MDM」和「自动化 API 未开启」，不会启动 MDM、替你安装扩展或修改它的设置。
+
+浮槎只能读取同一个 MDM 数据目录里的 `extension-seen`。有联络记录不代表扩展当前在线，没记录也不等于没安装。若在 Edge 转交给 MDM 的下载未出现，先确认任务已进入 MDM 列表。连接后的新任务可从「本次新增」查看；浮槎不会自动切换当前筛选，也不会把新任务一律标为 Edge 来源。

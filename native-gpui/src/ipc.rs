@@ -1,10 +1,13 @@
 //! Client for the existing single-line, authenticated loopback protocol.
 //! No listener, app launch, setting changes in the core, or implicit retry of writes.
-use crate::model::{Command, Done, List};
+use crate::{
+    connection::Issue,
+    model::{Command, Done, List},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     time::Duration,
@@ -18,8 +21,10 @@ const UNCERTAIN: &str = "未收到完整回复。请核对任务列表后再操�
 pub struct Endpoint {
     port: u16,
     token: String,
+    #[serde(skip)]
+    directory: PathBuf,
 }
-fn data_dir() -> Result<PathBuf, String> {
+pub fn data_dir() -> Result<PathBuf, Issue> {
     if let Some(dir) = std::env::var_os("MDM_DATA_DIR") {
         return Ok(PathBuf::from(dir));
     }
@@ -32,38 +37,52 @@ fn data_dir() -> Result<PathBuf, String> {
     }
     dirs::data_dir()
         .map(|dir| dir.join("misterdownloadmanager"))
-        .ok_or_else(|| "找不到本机数据目录".into())
+        .ok_or(Issue::NoEndpoint)
 }
 
-fn limited_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+pub fn limited_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
-    file.take(limit + 1).read_to_end(&mut buf).ok()?;
-    (buf.len() as u64 <= limit).then_some(buf)
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        Err(io::ErrorKind::InvalidData.into())
+    } else {
+        Ok(buf)
+    }
 }
-pub fn browsers() -> Vec<String> {
-    let Some(raw) = data_dir()
-        .ok()
-        .and_then(|dir| limited_file(&dir.join("extension-seen"), 65536))
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&raw)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(10)
-        .map(|s| s.replace('\t', " "))
-        .collect()
+
+enum ExchangeError {
+    Connect,
+    Invalid(String),
+    Uncertain,
 }
+impl ExchangeError {
+    fn for_write(self) -> String {
+        match self {
+            Self::Connect => Issue::Disconnected.title().into(),
+            Self::Invalid(message) => message,
+            Self::Uncertain => UNCERTAIN.into(),
+        }
+    }
+}
+
 impl Endpoint {
-    pub fn read() -> Result<Self, String> {
-        let data = limited_file(&data_dir()?.join("ipc.json"), 8192)
-            .ok_or("请先启动本机浮槎下载核心或 MDM")?;
-        serde_json::from_slice::<Self>(&data)
-            .ok()
-            .filter(|ep| ep.port != 0 && !ep.token.is_empty())
-            .ok_or_else(|| "本机连接信息无效，请重启下载核心".into())
+    pub fn read_in(dir: &Path) -> Result<Self, Issue> {
+        let data = limited_file(&dir.join("ipc.json"), 8192).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Issue::NoEndpoint
+            } else {
+                Issue::InvalidEndpoint
+            }
+        })?;
+        let mut endpoint: Self =
+            serde_json::from_slice(&data).map_err(|_| Issue::InvalidEndpoint)?;
+        if endpoint.port == 0 || endpoint.token.is_empty() {
+            return Err(Issue::InvalidEndpoint);
+        }
+        endpoint.directory = dir.to_path_buf();
+        Ok(endpoint)
     }
 
     fn addr(&self) -> SocketAddr {
@@ -80,30 +99,65 @@ impl Endpoint {
         Ok(bytes)
     }
 
-    fn exchange(&self, payload: Value) -> Result<String, String> {
-        let bytes = self.encode(payload)?;
+    fn exchange(&self, payload: Value) -> Result<String, ExchangeError> {
+        let bytes = self.encode(payload).map_err(ExchangeError::Invalid)?;
         let mut stream = TcpStream::connect_timeout(&self.addr(), Duration::from_millis(500))
-            .map_err(|_| "无法连接本机下载核心")?;
+            .map_err(|_| ExchangeError::Connect)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
-            .map_err(|_| "连接异常")?;
+            .map_err(|_| ExchangeError::Connect)?;
         stream
             .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|_| "连接异常")?;
-        stream.write_all(&bytes).map_err(|_| UNCERTAIN)?;
-        read_reply(stream)
+            .map_err(|_| ExchangeError::Connect)?;
+        stream
+            .write_all(&bytes)
+            .map_err(|_| ExchangeError::Uncertain)?;
+        read_reply(stream).map_err(|_| ExchangeError::Uncertain)
     }
 
-    pub fn snapshot(&self) -> Result<List, String> {
-        parse(&self.exchange(json!({"query":"list"}))?)
+    pub fn snapshot(&self) -> Result<List, Issue> {
+        let reply = self
+            .exchange(json!({"query":"list"}))
+            .map_err(|e| match e {
+                ExchangeError::Connect => Issue::Disconnected,
+                _ => Issue::NoAnswer,
+            })?;
+        parse_snapshot(&reply)
     }
 
     pub fn send(&self, command: &Command) -> Result<String, String> {
-        if Self::read()? != *self {
+        let dir = data_dir().map_err(|e| e.title().to_owned())?;
+        if Self::read_in(&dir).map_err(|e| e.title().to_owned())? != *self {
             return Err("下载核心已切换，请刷新后重新选择任务".into());
         }
-        describe(command, &self.exchange(command.payload())?)
+        describe(
+            command,
+            &self
+                .exchange(command.payload())
+                .map_err(ExchangeError::for_write)?,
+        )
     }
+}
+
+#[derive(Deserialize)]
+struct Failure {
+    #[serde(rename = "error")]
+    _error: String,
+    code: Option<String>,
+}
+
+fn parse_snapshot(line: &str) -> Result<List, Issue> {
+    if line == "denied" {
+        return Err(Issue::InvalidEndpoint);
+    }
+    if let Ok(error) = serde_json::from_str::<Failure>(line) {
+        return Err(if error.code.as_deref() == Some("api-off") {
+            Issue::ApiOff
+        } else {
+            Issue::NoAnswer
+        });
+    }
+    serde_json::from_str(line).map_err(|_| Issue::NoAnswer)
 }
 
 fn read_reply(stream: impl Read) -> Result<String, String> {
@@ -125,12 +179,6 @@ fn parse<T: serde::de::DeserializeOwned>(line: &str) -> Result<T, String> {
         "gone" => return Err("本机核心正在关闭".into()),
         "too-large" => return Err("任务过多，请分批操作".into()),
         _ => {}
-    }
-    #[derive(Deserialize)]
-    struct Failure {
-        #[serde(rename = "error")]
-        _error: String,
-        code: Option<String>,
     }
     if let Ok(err) = serde_json::from_str::<Failure>(line) {
         return Err(match err.code.as_deref() {
@@ -189,6 +237,24 @@ mod tests {
         assert_eq!(list.downloads[0].status, Status::Downloading);
         assert_eq!(list.downloads[0].source(), "example.invalid");
         assert_eq!(list.downloads[0].progress(), None);
+    }
+
+    #[test]
+    fn snapshot_requires_explicit_api_off_code() {
+        assert!(matches!(
+            parse_snapshot(r#"{"error":"hidden","code":"api-off"}"#),
+            Err(Issue::ApiOff)
+        ));
+        assert!(matches!(
+            parse_snapshot(r#"{"error":"api-off"}"#),
+            Err(Issue::NoAnswer)
+        ));
+        assert!(matches!(
+            parse_snapshot("denied"),
+            Err(Issue::InvalidEndpoint)
+        ));
+        assert!(matches!(parse_snapshot("timeout"), Err(Issue::NoAnswer)));
+        assert!(parse_snapshot(r#"{"downloads":[],"speed":0}"#).is_ok());
     }
 
     #[test]

@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod connection;
 mod demo;
 mod ipc;
 mod model;

@@ -81,13 +81,6 @@ impl Dashboard {
         )
     }
     pub(super) fn settings_form(&self, cx: &mut Context<Self>) -> Div {
-        let browsers = if self.mode != Mode::Live {
-            "模拟模式不读取浏览器接管记录".into()
-        } else if self.browsers.is_empty() {
-            "未发现接管记录".into()
-        } else {
-            self.browsers.join(" · ")
-        };
         let dark = cx.theme().is_dark();
         let fields = col()
             .gap_5()
@@ -121,7 +114,25 @@ impl Dashboard {
                             })),
                     ),
             ))
-            .child(group("浏览器接管记录", hint(browsers, cx)))
+            .when(self.mode == Mode::Live, |el| {
+                let state = self.issue.map(Issue::title).unwrap_or_else(|| {
+                    if self.endpoint.is_some() {
+                        "已连接本机 MDM"
+                    } else {
+                        "正在连接…"
+                    }
+                });
+                el.child(group(
+                    "MDM 连接",
+                    col().gap_2().child(state).child(self.edge_summary(cx)),
+                ))
+            })
+            .when(self.mode != Mode::Live, |el| {
+                el.child(group(
+                    "浏览器接管",
+                    hint("模拟模式不会读取本机扩展联络记录。", cx),
+                ))
+            })
             .child(hint(
                 "浮槎原生端不会启动或重启下载核心，也不会更改 MDM 设置。",
                 cx,
@@ -216,7 +227,7 @@ impl Dashboard {
                         }),
                 ),
             ))
-            .when_some(self.error.clone(), |el, error| el.child(hint(error, cx)));
+            .when_some(self.issue, |el, issue| el.child(hint(issue.guidance(), cx)));
         let buttons = row().gap_2().child(self.back(cx)).child(
             Button::new("submit")
                 .debug_selector(|| "submit".to_string())
@@ -292,30 +303,65 @@ impl Dashboard {
             cx,
         )
     }
+    fn edge_summary(&self, cx: &App) -> Div {
+        let state = self.browser_history.edge;
+        col()
+            .debug_selector(|| "edge-history".into())
+            .gap_1()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("Microsoft Edge · {}", state.label())),
+            )
+            .child(hint(
+                "仅表示该 MDM 数据目录中的历史记录，不代表扩展现在能接管下载。",
+                cx,
+            ))
+            .when(state == EdgeHistory::NotSeen, |el| {
+                el.child(hint(
+                    "可在 Edge 的扩展页面确认 MDM 扩展已启用，再点一下浏览器工具栏上的 MDM 图标。",
+                    cx,
+                ))
+            })
+            .when(!self.browser_history.browsers.is_empty(), |el| {
+                el.child(hint(
+                    format!(
+                        "曾联络的浏览器：{}",
+                        self.browser_history.browsers.join(" · ")
+                    ),
+                    cx,
+                ))
+            })
+    }
+
     pub(super) fn connection(&self, cx: &mut Context<Self>) -> Div {
         let offline = self.mode == Mode::Offline;
-        let message = self.error.clone().unwrap_or_else(|| {
-            if offline {
-                "这是离线预览，不会访问任何本机核心。"
-            } else {
-                "正在查找本机下载核心…"
-            }
-            .into()
-        });
-        col()
-            .flex_1()
-            .items_center()
-            .justify_center()
+        let (title, message) = if offline {
+            ("尚未连接下载核心", "这是离线预览，不会访问任何本机核心。")
+        } else if let Some(issue) = self.issue {
+            (issue.title(), issue.guidance())
+        } else {
+            (
+                "正在连接本机 MDM…",
+                "浮槎通过当前机器上的 MDM 读取下载列表。",
+            )
+        };
+        let content = col()
             .gap_4()
+            .w_full()
+            .max_w(px(514.))
             .child(super::dashboard::brand(cx))
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(
-                if offline || self.error.is_some() {
-                    "尚未连接下载核心"
-                } else {
-                    "正在连接…"
-                },
-            ))
-            .child(hint(message, cx))
+            .child(
+                col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(hint(message, cx)),
+            )
             .when(offline, |el| {
                 el.child(
                     Button::new("demo")
@@ -332,13 +378,32 @@ impl Dashboard {
             })
             .when(!offline, |el| {
                 el.child(
-                    Button::new("retry")
-                        .icon(IconName::RefreshCw)
-                        .label("立即重试")
-                        .disabled(self.polling)
-                        .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
+                    col()
+                        .gap_3()
+                        .pt_4()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(self.edge_summary(cx))
+                        .child(
+                            row()
+                                .gap_3()
+                                .child(
+                                    Button::new("retry")
+                                        .debug_selector(|| "retry".into())
+                                        .icon(IconName::RefreshCw)
+                                        .label("重新检查")
+                                        .disabled(self.polling)
+                                        .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
+                                )
+                                .child(hint("也会自动重试连接", cx)),
+                        ),
                 )
-                .child(hint("核心启动且自动化 API 开启后将自动连接。", cx))
-            })
+            });
+        col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(content)
     }
 }

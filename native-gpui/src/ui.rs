@@ -1,6 +1,7 @@
 use crate::{
+    connection::{BrowserHistory, EdgeHistory, Issue, Probe},
     demo,
-    ipc::{self, Endpoint},
+    ipc::Endpoint,
     model::*,
     settings::Preferences,
 };
@@ -43,10 +44,11 @@ pub struct Dashboard {
     category: Option<String>,
     later: bool,
     prefs: Preferences,
-    browsers: Vec<String>,
+    browser_history: BrowserHistory,
+    arrivals: Arrivals,
     next_id: u64,
     endpoint: Option<Arc<Endpoint>>,
-    error: Option<String>,
+    issue: Option<Issue>,
     status: String,
     polling: bool,
     submitting: bool,
@@ -113,10 +115,11 @@ impl Dashboard {
             category: None,
             later: false,
             prefs,
-            browsers: Vec::new(),
+            browser_history: BrowserHistory::default(),
+            arrivals: Arrivals::default(),
             next_id,
             endpoint: None,
-            error: None,
+            issue: None,
             status,
             polling: false,
             submitting: false,
@@ -149,7 +152,7 @@ impl Dashboard {
     }
     fn ready(&self) -> bool {
         !self.submitting
-            && (self.mode == Mode::Demo || (self.endpoint.is_some() && self.error.is_none()))
+            && (self.mode == Mode::Demo || (self.endpoint.is_some() && self.issue.is_none()))
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.mode != Mode::Live || self.polling || self.submitting {
@@ -157,12 +160,9 @@ impl Dashboard {
         }
         self.polling = true;
         let revision = self.revision;
-        let task = cx.background_spawn(async {
-            let endpoint = Endpoint::read()?;
-            endpoint.snapshot().map(|list| (endpoint, list))
-        });
+        let task = cx.background_spawn(async { Probe::check() });
         cx.spawn(async move |weak, cx| {
-            let result = task.await;
+            let probe = task.await;
             let _ = weak.update(cx, |view, cx| {
                 view.polling = false;
                 // A refresh that began before a mutation cannot replace newer state.
@@ -170,27 +170,32 @@ impl Dashboard {
                     view.refresh(cx);
                     return;
                 }
-                match result {
-                    Ok((endpoint, list)) => {
-                        if view.endpoint.as_deref().is_some_and(|ep| ep != &endpoint) {
-                            if matches!(view.page, Page::Confirm { .. }) {
-                                view.page = Page::List;
-                            }
-                            view.status = "本机核心已切换，请重新核对任务".into();
-                            view.filter = Filter::All;
-                        }
-                        view.endpoint = Some(Arc::new(endpoint));
-                        view.error = None;
-                        view.list = list;
-                    }
-                    Err(error) => {
-                        view.error = Some(error);
-                    }
-                }
+                view.apply_probe(probe);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn apply_probe(&mut self, probe: Probe) {
+        self.browser_history = probe.history;
+        match probe.result {
+            Ok((endpoint, list)) => {
+                let same_core = self.endpoint.as_deref() == Some(&endpoint);
+                if self.endpoint.is_some() && !same_core {
+                    if matches!(self.page, Page::Confirm { .. }) {
+                        self.page = Page::List;
+                    }
+                    self.status = "本机核心已切换，请重新核对任务".into();
+                    self.filter = Filter::All;
+                }
+                self.arrivals.observe(&self.list, &list, same_core);
+                self.endpoint = Some(Arc::new(endpoint));
+                self.issue = None;
+                self.list = list;
+            }
+            Err(issue) => self.issue = Some(issue),
+        }
     }
 
     fn execute(&mut self, cmd: Command, cx: &mut Context<Self>) {
@@ -270,17 +275,6 @@ impl Dashboard {
         self.page = Page::Settings;
         self.status.clear();
         set(&self.directory, &self.prefs.directory, window, cx);
-        if self.mode == Mode::Live {
-            let task = cx.background_spawn(async { ipc::browsers() });
-            cx.spawn(async move |weak, cx| {
-                let browsers = task.await;
-                let _ = weak.update(cx, |view, cx| {
-                    view.browsers = browsers;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
         cx.notify();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -362,9 +356,9 @@ impl Render for Dashboard {
         let mode = match self.mode {
             Mode::Demo => "模拟模式 · 不会下载或写入磁盘",
             Mode::Offline => "离线预览 · 不会连接本机核心",
-            Mode::Live if self.error.is_some() => "连接中断 · 自动重试中",
+            Mode::Live if self.issue.is_some() => self.issue.unwrap().title(),
             Mode::Live if self.endpoint.is_none() => "正在连接本机核心",
-            Mode::Live => "本机核心 · 已连接",
+            Mode::Live => "已连接本机 MDM",
         };
         col()
             .size_full()

@@ -1,6 +1,7 @@
 //! Wire shapes from crates/ipc/src/{lib,api}.rs. This client has no authority to
 //! change MDM settings, start a daemon, enable the API, or request remote control.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,17 +151,42 @@ impl Download {
     }
 }
 
+/// IDs that first appeared after the initial snapshot of the same core.
+#[derive(Default)]
+pub struct Arrivals(BTreeSet<u64>);
+impl Arrivals {
+    pub fn observe(&mut self, previous: &List, next: &List, same_core: bool) {
+        if !same_core {
+            self.0.clear();
+            return;
+        }
+        let previous = previous
+            .downloads
+            .iter()
+            .map(|d| d.id)
+            .collect::<BTreeSet<_>>();
+        let next = next.downloads.iter().map(|d| d.id).collect::<BTreeSet<_>>();
+        self.0.retain(|id| next.contains(id));
+        self.0.extend(next.difference(&previous).copied());
+    }
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub enum Filter {
     #[default]
     All,
+    Recent,
     Status(Status),
     Category(String),
 }
 impl Filter {
-    pub fn matches(&self, d: &Download) -> bool {
+    pub fn matches(&self, d: &Download, arrivals: &Arrivals) -> bool {
         match self {
             Self::All => true,
+            Self::Recent => arrivals.0.contains(&d.id),
             Self::Status(s) => d.status == *s,
             Self::Category(k) => d.category == *k,
         }
@@ -168,6 +194,7 @@ impl Filter {
     pub fn label<'a>(&'a self, list: &'a List) -> &'a str {
         match self {
             Self::All => "全部下载",
+            Self::Recent => "本次新增",
             Self::Status(s) => s.label(),
             Self::Category(k) => list
                 .categories
@@ -177,19 +204,24 @@ impl Filter {
                 .unwrap_or(k),
         }
     }
-    pub fn indices(&self, list: &List, search: &str) -> Vec<usize> {
+    pub fn indices(&self, list: &List, search: &str, arrivals: &Arrivals) -> Vec<usize> {
         let query = search.trim().to_lowercase();
-        list.downloads
+        let mut indices = list
+            .downloads
             .iter()
             .enumerate()
             .filter(|(_, d)| {
-                self.matches(d)
+                self.matches(d, arrivals)
                     && (query.is_empty()
                         || d.file.to_lowercase().contains(&query)
                         || d.url.to_lowercase().contains(&query))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect::<Vec<_>>();
+        if *self == Self::Recent {
+            indices.sort_by_key(|&i| std::cmp::Reverse(list.downloads[i].id));
+        }
+        indices
     }
 }
 

@@ -272,14 +272,18 @@ mod tests {
     fn names_urls_status_and_category() {
         let list = fixture();
         assert_eq!(
-            Filter::Category("Documents".into()).indices(&list, " .PDF "),
+            Filter::Category("Documents".into()).indices(&list, " .PDF ", &Arrivals::default()),
             [0, 4]
         );
         assert_eq!(
-            Filter::Status(Status::Error).indices(&list, "SKY.EXAMPLE"),
+            Filter::Status(Status::Error).indices(&list, "SKY.EXAMPLE", &Arrivals::default()),
             [5]
         );
-        assert!(Filter::All.indices(&list, "不存在").is_empty());
+        assert!(
+            Filter::All
+                .indices(&list, "不存在", &Arrivals::default())
+                .is_empty()
+        );
         let mut item = list.downloads[0].clone();
         item.size = Some(0);
         assert_eq!(item.progress(), None);

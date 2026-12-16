@@ -87,3 +87,88 @@ fn filters_and_bulk_controls_at_minimum_size(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("toggle-2").is_some());
     assert!(cx.debug_bounds("toggle-1").is_none());
 }
+
+fn paired(token: &str, list: List) -> Probe {
+    let endpoint = serde_json::from_value(serde_json::json!({"port":9999,"token":token})).unwrap();
+    Probe {
+        result: Ok((endpoint, list)),
+        history: BrowserHistory {
+            edge: EdgeHistory::Seen,
+            browsers: vec!["Microsoft Edge".into()],
+        },
+    }
+}
+
+#[gpui::test]
+fn reconnect_then_show_new_jobs_preserves_active_view_until_click(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    view.update_in(cx, |v, _, cx| {
+        // Inject real wire-shaped snapshots; no live poll executes in this test.
+        v.apply_probe(paired("test-one", demo::fixture()));
+        v.filter = Filter::Status(Status::Error);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("recent").is_none());
+
+    view.update_in(cx, |v, _, cx| {
+        v.apply_probe(Probe {
+            result: Err(Issue::Disconnected),
+            history: BrowserHistory::default(),
+        });
+        assert_eq!(v.list.downloads.len(), 7);
+        let mut list = demo::fixture();
+        let mut new = list.downloads[0].clone();
+        new.file = "Edge 测试.pdf".into();
+        new.id = 99;
+        list.downloads.push(new);
+        v.apply_probe(paired("test-one", list));
+        assert!(v.filter == Filter::Status(Status::Error));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "recent");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.filter.indices(&v.list, "", &v.arrivals), [7])
+    });
+    assert!(cx.debug_bounds("toggle-99").is_some());
+
+    view.update_in(cx, |v, _, cx| {
+        v.apply_probe(paired("test-restarted", demo::fixture()));
+        assert!(v.filter == Filter::All);
+        assert_eq!(v.arrivals.count(), 0);
+        cx.notify();
+    });
+}
+
+#[gpui::test]
+fn diagnostics_separate_explicit_api_off_and_edge_history(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Offline);
+    assert!(cx.debug_bounds("edge-history").is_none());
+    view.update_in(cx, |v, _, cx| {
+        v.mode = Mode::Live;
+        v.apply_probe(Probe {
+            result: Err(Issue::ApiOff),
+            history: BrowserHistory {
+                edge: EdgeHistory::Seen,
+                browsers: vec!["Microsoft Edge".into()],
+            },
+        });
+        assert_eq!(v.issue, Some(Issue::ApiOff));
+        assert_eq!(v.browser_history.edge, EdgeHistory::Seen);
+        assert!(!v.ready());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("edge-history").is_some());
+    assert!(cx.debug_bounds("retry").is_some());
+    assert!(cx.debug_bounds("add").is_none());
+    view.update_in(cx, |v, _, cx| {
+        v.apply_probe(paired("test", demo::fixture()));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("add").is_some());
+    click(cx, "settings");
+    assert!(cx.debug_bounds("edge-history").is_some());
+}
