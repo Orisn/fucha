@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "fucha-managed-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Offline Fucha managed-entry engineering harness"
+
+[[bin]]
+name = "fucha-managed-engine"
+path = "src/main.rs"
+required-features = ["managed-smoke"]
+
+[features]
+default = []
+managed-smoke = []
+
+[dependencies]
+dirs = "7.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[build-dependencies]
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+tempfile = "3.27.0"

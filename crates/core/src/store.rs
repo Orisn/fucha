@@ -49,15 +49,24 @@ pub fn path() -> Option<PathBuf> {
     mdm_ipc::data_dir().map(|d| d.join("downloads.json"))
 }
 
+impl Loaded {
+    /// Start with an empty list and default settings, without discovering, reading, repairing or
+    /// migrating an MDM profile. This does not start a worker, queue, remote service or update.
+    /// The ordinary default regional formatting may read the OS locale.
+    pub fn fresh() -> Self {
+        Self {
+            next_id: 1,
+            items: Vec::new(),
+            columns: None,
+            settings: Settings::default(),
+            queues: Vec::new(),
+        }
+    }
+}
+
 /// Load the list; a missing file gives an empty list, a damaged one is kept aside.
 pub fn load() -> Loaded {
-    let empty = Loaded {
-        next_id: 1,
-        items: Vec::new(),
-        columns: None,
-        settings: Settings::default(),
-        queues: Vec::new(),
-    };
+    let empty = Loaded::fresh();
     let Some(p) = path() else { return empty };
     load_from(&p, empty)
 }
