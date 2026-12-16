@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod chrome;
 mod connection;
 mod demo;
 mod ipc;

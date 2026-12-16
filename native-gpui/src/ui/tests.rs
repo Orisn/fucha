@@ -57,11 +57,15 @@ fn offline_to_mock_to_new_download(cx: &mut TestAppContext) {
 #[gpui::test]
 fn confirmation_and_settings(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx, Mode::Demo);
-    click(cx, "Delete-3");
+    click(cx, "more-3");
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(matches!(v.page, Page::Confirm { .. })));
     click(cx, "cancel");
     view.read_with(cx, |v, _| assert_eq!(v.list.downloads.len(), 7));
-    click(cx, "Delete-3");
+    click(cx, "more-3");
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
     click(cx, "confirm");
     view.read_with(cx, |v, _| assert_eq!(v.list.downloads.len(), 6));
     click(cx, "settings");
@@ -255,4 +259,59 @@ fn panel_settles_then_leaves_and_retains_list(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("panel-surface").is_none());
     assert!(cx.debug_bounds("toggle-1").is_some());
+}
+
+#[gpui::test]
+fn categories_can_be_selected_by_keyboard_inside_the_panel(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    click(cx, "add");
+    click(cx, "category-picker");
+    cx.simulate_keystrokes("down down down enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.category.as_deref(), Some("Documents"))
+    });
+    assert!(cx.debug_bounds("panel-surface").is_some());
+}
+
+#[gpui::test]
+fn keyboard_can_open_row_menu_and_delete_keeps_confirmation(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    cx.simulate_accessibility_activation();
+    let label = "天河延时摄影.mp4 · 更多操作";
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let tree: serde_json::Value =
+                serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+            tree["gpui_focus"]
+                .as_str()
+                .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
+        })
+    };
+    for _ in 0..48 {
+        if focused(cx) {
+            break;
+        }
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+    }
+    assert!(
+        focused(cx),
+        "The labelled More button must be part of the keyboard tab order"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(matches!(
+            v.page,
+            Page::Confirm {
+                action: Action::Delete,
+                ..
+            }
+        ));
+        assert_eq!(v.list.downloads.len(), 7);
+    });
 }

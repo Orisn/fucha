@@ -87,7 +87,7 @@ impl Dashboard {
             } else {
                 ThemeMode::Light
             };
-            Theme::change(mode, Some(window), cx);
+            preview_theme(mode, window, cx);
         }
         self.status.clear();
         self.close_panel(cx);
@@ -96,8 +96,8 @@ impl Dashboard {
     pub(super) fn panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (title, body) = match &self.page {
             Page::List => unreachable!("panel is only mounted for a form or confirmation"),
-            Page::Add => ("添加下载", self.add_form(cx)),
-            Page::Settings => ("设置", self.settings_form(cx)),
+            Page::Add => ("添加下载", self.add_form(window, cx)),
+            Page::Settings => ("设置", self.settings_form(window, cx)),
             Page::Confirm {
                 action,
                 ids,

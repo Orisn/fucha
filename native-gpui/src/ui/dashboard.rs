@@ -1,4 +1,6 @@
 use super::*;
+use gpui::Anchor;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 
 pub(super) fn brand(cx: &App) -> Div {
     // Original BrandMark paths, rendered as two independent GPUI masks.
@@ -224,45 +226,47 @@ impl Dashboard {
                     ),
             )
     }
-    fn stats(&self, counts: &Counts, cx: &App) -> Div {
-        let list = &self.list;
-        let count = |s| counts.status(s).to_string();
-        let entries = [
-            ("当前速度", speed(list.speed), IconName::ArrowDown),
-            ("下载中", count(Status::Downloading), IconName::LoaderCircle),
-            ("已完成", count(Status::Complete), IconName::CircleCheck),
+    fn summary(&self, counts: &Counts, cx: &App) -> Div {
+        let metrics = [
+            ("当前速度", speed(self.list.speed)),
+            ("下载中", counts.status(Status::Downloading).to_string()),
+            ("已完成", counts.status(Status::Complete).to_string()),
             (
                 "可用空间",
-                list.free.map(bytes).unwrap_or_else(|| "未知".into()),
-                IconName::HardDrive,
+                self.list.free.map(bytes).unwrap_or_else(|| "未知".into()),
             ),
         ];
         row()
-            .gap_3()
-            .children(entries.into_iter().map(|(label, value, icon)| {
-                col()
-                    .gap_1()
-                    .rounded_lg()
-                    .flex_1()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .px_4()
-                    .py_3()
-                    .child(
+            .h(px(46.))
+            .flex_shrink_0()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                row()
+                    .h_full()
+                    .w_full()
+                    .children(metrics.into_iter().enumerate().map(|(i, (name, value))| {
                         row()
+                            .h(px(20.))
+                            .flex_1()
+                            .min_w_0()
+                            .justify_between()
+                            .px_3()
                             .gap_2()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(icon)
-                            .child(hint(label, cx)),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(value),
-                    )
-            }))
+                            .when(i > 0, |el| el.border_l_1().border_color(cx.theme().border))
+                            .child(hint(name, cx).flex_shrink_0())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(value),
+                            )
+                    })),
+            )
     }
+
     fn batch(&self, cx: &mut Context<Self>) -> Div {
         let mut result = row().gap_1().child(hint("全部任务", cx).pr_2());
         for (action, label) in [
@@ -308,7 +312,7 @@ impl Dashboard {
         }
         result
     }
-    pub(super) fn home(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn home(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let counts = Counts::of(&self.list);
         let search = value(&self.search, cx);
         let indices = self.filter.indices(&self.list, &search, &self.arrivals);
@@ -356,9 +360,8 @@ impl Dashboard {
             })
             .child(
                 div().w(px(230.)).child(
-                    Input::new(&self.search)
-                        .prefix(IconName::Search)
-                        .cleanable(true),
+                    quiet_input(&self.search, "搜索文件或地址", false, window, cx)
+                        .prefix(IconName::Search),
                 ),
             )
             .child(
@@ -384,8 +387,8 @@ impl Dashboard {
                     .gap_3()
                     .child(hint("文件与来源", cx).flex_1())
                     .child(hint("进度", cx).w(px(153.)))
-                    .child(hint("状态", cx).w(px(80.)))
-                    .child(hint("操作", cx).w(px(134.))),
+                    .child(hint("状态", cx).w(px(92.)))
+                    .child(hint("操作", cx).w(px(112.))),
             );
         let table = if indices.is_empty() {
             table.child(
@@ -451,7 +454,7 @@ impl Dashboard {
                                     .child(format!("{} · 暂停操作，正在自动重试", issue.title())),
                             )
                         })
-                        .child(self.stats(&counts, cx))
+                        .child(self.summary(&counts, cx))
                         .child(self.batch(cx))
                         .child(table),
                 ),
@@ -461,23 +464,36 @@ impl Dashboard {
     fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = d.id;
         let progress = d.progress();
+        let dark = cx.theme().is_dark();
         let tint = match d.status {
-            Status::Complete => cx.theme().success,
-            Status::Error => cx.theme().danger,
-            Status::Downloading => {
-                if cx.theme().is_dark() {
-                    rgb(0x82baff).into()
+            Status::Complete => {
+                if dark {
+                    rgb(0x84d5a8)
                 } else {
-                    rgb(0x2765ac).into()
+                    rgb(0x237344)
                 }
             }
-            _ => cx.theme().muted_foreground,
+            Status::Error => {
+                if dark {
+                    rgb(0xffaba6)
+                } else {
+                    rgb(0xa33c34)
+                }
+            }
+            Status::Downloading => {
+                if dark {
+                    rgb(0x9bc4f7)
+                } else {
+                    rgb(0x285c94)
+                }
+            }
+            _ => cx.theme().muted_foreground.into(),
         };
-        let sizes = if let Some(n) = d.size {
-            format!("{} / {}", bytes(d.downloaded), bytes(n))
-        } else {
-            format!("{} / 未知", bytes(d.downloaded))
-        };
+        let size = d.size.map(bytes).unwrap_or_else(|| "未知".into());
+        let reading = format!("{} / {size}", bytes(d.downloaded));
+        let reading = progress
+            .filter(|_| d.status != Status::Queued)
+            .map_or(reading.clone(), |p| format!("{:.0}% · {reading}", p * 100.));
         let category = self
             .list
             .categories
@@ -488,18 +504,84 @@ impl Dashboard {
         let source = if category.is_empty() {
             d.source()
         } else {
-            format!("{} · {}", category, d.source())
+            format!("{category} · {}", d.source())
         };
         let detail = match &d.added {
             Some(added) if !added.is_empty() => format!("{source} · {added}"),
             _ => source,
         };
-        let mut actions = row().w(px(134.)).justify_end().gap_1();
+        let more = Button::new(("more", id))
+            .debug_selector(move || format!("more-{id}"))
+            .ghost()
+            .small()
+            .icon(IconName::Ellipsis)
+            .tooltip("更多操作")
+            .accessibility_label(format!("{} · 更多操作", d.file))
+            .disabled(!self.ready())
+            .dropdown_menu_with_anchor(Anchor::TopRight, {
+                let owner = cx.weak_entity();
+                move |menu, _, cx| {
+                    let data = owner
+                        .read_with(cx, |v, _| {
+                            let task = v.list.downloads.iter().find(|task| task.id == id)?;
+                            Some((
+                                v.mode == Mode::Live && Path::new(&task.path).is_absolute(),
+                                task.status,
+                                v.endpoint.clone(),
+                            ))
+                        })
+                        .ok()
+                        .flatten();
+                    let Some((can_reveal, status, endpoint)) = data else {
+                        return menu.label("此任务已不在列表中");
+                    };
+                    let reveal = owner.clone();
+                    let ep = endpoint.clone();
+                    let menu = menu
+                        .item(
+                            PopupMenuItem::new("在文件夹中显示")
+                                .icon(IconName::FolderOpen)
+                                .disabled(!can_reveal)
+                                .on_click(move |_, _, cx| {
+                                    let _ = reveal.update(cx, |v, cx| v.reveal_row(id, &ep, cx));
+                                }),
+                        )
+                        .separator();
+                    [
+                        (Action::Remove, IconName::ListMinus),
+                        (Action::Delete, IconName::Trash),
+                    ]
+                    .into_iter()
+                    .fold(menu, |menu, (action, icon)| {
+                        let owner = owner.clone();
+                        let endpoint = endpoint.clone();
+                        let item = PopupMenuItem::new(action.label())
+                            .icon(icon)
+                            .disabled(!action.available(status))
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |v, cx| {
+                                    v.confirm_row(id, action, &endpoint, window, cx)
+                                });
+                            });
+                        menu.item(if action == Action::Delete {
+                            item.danger()
+                        } else {
+                            item
+                        })
+                    })
+                }
+            });
+        let mut controls = row().w(px(112.)).justify_end().gap_2();
         if let Some(action) = d.status.action() {
-            actions = actions.child(
+            let label = match d.status {
+                Status::Queued => "开始",
+                Status::Error => "重试",
+                _ => action.label(),
+            };
+            controls = controls.child(
                 Button::new(("toggle", id))
-                    .ghost()
                     .small()
+                    .secondary()
                     .disabled(!self.ready())
                     .debug_selector(move || format!("toggle-{id}"))
                     .icon(if action == Action::Pause {
@@ -507,61 +589,10 @@ impl Dashboard {
                     } else {
                         IconName::Play
                     })
-                    .tooltip(if d.status == Status::Queued {
-                        "立即开始"
-                    } else {
-                        action.label()
-                    })
+                    .label(label)
+                    .accessibility_label(format!("{label} {}", d.file))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.execute(Command::Act(action, vec![id]), cx)
-                    })),
-            );
-        }
-        let path = d.path.clone();
-        actions = actions.child(
-            Button::new(("reveal", id))
-                .ghost()
-                .small()
-                .icon(IconName::FolderOpen)
-                .tooltip(if self.mode == Mode::Live {
-                    "在文件夹中显示"
-                } else {
-                    "模拟模式下没有实际文件"
-                })
-                .disabled(
-                    !self.ready() || self.mode != Mode::Live || !Path::new(&path).is_absolute(),
-                )
-                .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(Path::new(&path)))),
-        );
-        for (action, icon) in [
-            (Action::Remove, IconName::ListMinus),
-            (Action::Delete, IconName::Trash),
-        ] {
-            let file = d.file.clone();
-            let path = d.path.clone();
-            actions = actions.child(
-                Button::new(format!("{action:?}-{id}"))
-                    .debug_selector(move || format!("{action:?}-{id}"))
-                    .ghost()
-                    .small()
-                    .icon(icon)
-                    .tooltip(if action.available(d.status) {
-                        action.label()
-                    } else {
-                        "请先暂停任务"
-                    })
-                    .disabled(!self.ready() || !action.available(d.status))
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        v.open_panel(
-                            Page::Confirm {
-                                action,
-                                ids: vec![id],
-                                title: file.clone(),
-                                detail: path.clone(),
-                            },
-                            w,
-                            cx,
-                        );
                     })),
             );
         }
@@ -582,12 +613,12 @@ impl Dashboard {
                     .child(
                         div()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(d.file.clone()),
                     )
                     .child(
                         hint(d.error.clone().unwrap_or(detail), cx)
-                            .when(d.error.is_some(), |el| el.text_color(cx.theme().danger))
+                            .when(d.error.is_some(), |el| el.text_color(tint))
                             .truncate(),
                     ),
             )
@@ -596,7 +627,7 @@ impl Dashboard {
                     .gap_2()
                     .w(px(153.))
                     .child(
-                        row().h(px(5.)).rounded_full().bg(cx.theme().muted).child(
+                        row().h(px(4.)).rounded_full().bg(cx.theme().muted).child(
                             div()
                                 .h_full()
                                 .rounded_full()
@@ -604,36 +635,76 @@ impl Dashboard {
                                 .bg(tint),
                         ),
                     )
-                    .child(hint(sizes, cx).truncate()),
+                    .child(hint(reading, cx).truncate()),
             )
             .child(
                 col()
-                    .w(px(80.))
+                    .w(px(92.))
                     .gap_1()
-                    .text_xs()
                     .child(
-                        div()
+                        row()
+                            .gap_1p5()
+                            .text_xs()
                             .text_color(tint)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(if d.speed > 0 {
-                                progress
-                                    .map(|p| format!("{} {:.0}%", d.status.label(), p * 100.))
-                                    .unwrap_or_else(|| d.status.label().to_owned())
-                            } else {
-                                d.status.label().to_owned()
-                            }),
+                            .child(div().size(px(6.)).rounded_full().bg(tint).flex_shrink_0())
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(d.status.label()),
+                            ),
                     )
-                    .child(hint(
-                        if d.speed > 0 {
-                            speed(d.speed)
-                        } else {
-                            progress
-                                .map(|p| format!("{:.0}%", 100. * p))
-                                .unwrap_or_else(|| "—".into())
-                        },
-                        cx,
-                    )),
+                    .when(d.speed > 0, |el| {
+                        el.child(hint(speed(d.speed), cx).pl(px(12.)))
+                    }),
             )
-            .child(actions)
+            .child(controls.child(more))
+    }
+
+    fn confirm_row(
+        &mut self,
+        id: u64,
+        action: Action,
+        expected: &Option<Arc<Endpoint>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready() || self.endpoint != *expected || !matches!(self.page, Page::List) {
+            return;
+        }
+        let Some(d) = self
+            .list
+            .downloads
+            .iter()
+            .find(|task| task.id == id && action.available(task.status))
+        else {
+            self.status = "任务的状态已改变，请重新选择。".into();
+            cx.notify();
+            return;
+        };
+        self.open_panel(
+            Page::Confirm {
+                action,
+                ids: vec![id],
+                title: d.file.clone(),
+                detail: d.path.clone(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn reveal_row(&mut self, id: u64, expected: &Option<Arc<Endpoint>>, cx: &mut Context<Self>) {
+        if !self.ready()
+            || self.mode != Mode::Live
+            || self.endpoint != *expected
+            || !matches!(self.page, Page::List)
+        {
+            return;
+        }
+        if let Some(task) = self.list.downloads.iter().find(|task| task.id == id)
+            && Path::new(&task.path).is_absolute()
+        {
+            cx.reveal_path(Path::new(&task.path));
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::{
+    chrome,
     connection::{BrowserHistory, EdgeHistory, Issue, Probe},
     demo,
     ipc::Endpoint,
@@ -6,7 +7,7 @@ use crate::{
     settings::Preferences,
 };
 use gpui::{
-    App, Div, Entity, FocusHandle, FontWeight, PathPromptOptions, ScrollStrategy,
+    App, Div, Entity, FocusHandle, Focusable as _, FontWeight, PathPromptOptions, ScrollStrategy,
     UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, svg, uniform_list,
 };
 use gpui_component::{
@@ -89,6 +90,32 @@ fn marine_primary(button: Button, enabled: bool, cx: &App) -> Button {
         )
         .when(enabled, |b| b.bg(rgb(0x203b5a)))
 }
+fn quiet_input(
+    field: &Entity<InputState>,
+    label: &'static str,
+    disabled: bool,
+    window: &Window,
+    cx: &App,
+) -> Input {
+    let focused = !disabled && field.read(cx).focus_handle(cx).is_focused(window);
+    Input::new(field)
+        .aria_label(label)
+        .cleanable(true)
+        .disabled(disabled)
+        .focus_bordered(false)
+        // One strong color edge at a fixed width instead of a heavy outer glow.
+        .when(focused, |input| {
+            input.border_color(if cx.theme().is_dark() {
+                rgb(0x86b9ef)
+            } else {
+                rgb(0x285b95)
+            })
+        })
+}
+fn preview_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    Theme::change(mode, Some(window), cx);
+    chrome::sync(window, cx.theme().is_dark());
+}
 fn set(field: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
     field.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx))
 }
@@ -118,6 +145,14 @@ impl Dashboard {
             }
         })
         .detach();
+        for field in [&search, &url, &name, &directory] {
+            cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let list = if mode == Mode::Demo {
             demo::fixture()
         } else {
@@ -154,6 +189,18 @@ impl Dashboard {
             submitting: false,
             revision: 0,
         };
+        chrome::sync(window, cx.theme().is_dark());
+        #[cfg(target_os = "windows")]
+        {
+            cx.observe_window_activation(window, |_, window, cx| {
+                chrome::sync(window, cx.theme().is_dark())
+            })
+            .detach();
+            cx.observe_window_appearance(window, |_, window, cx| {
+                chrome::sync(window, cx.theme().is_dark())
+            })
+            .detach();
+        }
         view.refresh(cx);
         cx.spawn(async move |weak, cx| {
             loop {
@@ -416,7 +463,7 @@ impl Render for Dashboard {
             if self.mode == Mode::Offline || (self.mode == Mode::Live && self.endpoint.is_none()) {
                 self.connection(cx)
             } else {
-                self.home(cx)
+                self.home(window, cx)
             };
         let panel = panel_open.then(|| self.panel(window, cx));
         let mode = match self.mode {

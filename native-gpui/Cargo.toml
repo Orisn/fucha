@@ -26,3 +26,12 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 [profile.dev]
 debug = 0
 incremental = false
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "=0.6.2"
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }

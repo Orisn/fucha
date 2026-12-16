@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 
 fn panel(
     title: &'static str,
@@ -83,18 +84,18 @@ impl Dashboard {
             .on_click(cx.listener(|v, _, w, cx| v.cancel_panel(w, cx)))
     }
 
-    fn dir_field(&self, cx: &mut Context<Self>) -> Div {
+    fn dir_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         group(
             "保存目录",
             row()
                 .gap_2()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.directory)
-                            .cleanable(true)
-                            .disabled(self.submitting),
-                    ),
-                )
+                .child(div().flex_1().min_w_0().child(quiet_input(
+                    &self.directory,
+                    "保存目录",
+                    self.submitting,
+                    window,
+                    cx,
+                )))
                 .when(self.mode == Mode::Live, |line| {
                     line.child(
                         Button::new("choose")
@@ -106,11 +107,11 @@ impl Dashboard {
                 }),
         )
     }
-    pub(super) fn settings_form(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn settings_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let dark = cx.theme().is_dark();
         let fields = col()
             .gap_5()
-            .child(self.dir_field(cx))
+            .child(self.dir_field(window, cx))
             .child(hint(
                 "仅在原生端新建任务时预填此目录。留空时按下载核心的分类规则保存。",
                 cx,
@@ -125,7 +126,7 @@ impl Dashboard {
                             .icon(IconName::Sun)
                             .when(!dark, |b| b.primary())
                             .on_click(cx.listener(|_, _, w, cx| {
-                                Theme::change(ThemeMode::Light, Some(w), cx);
+                                preview_theme(ThemeMode::Light, w, cx);
                                 cx.notify();
                             })),
                     )
@@ -135,7 +136,7 @@ impl Dashboard {
                             .icon(IconName::Moon)
                             .when(dark, |b| b.primary())
                             .on_click(cx.listener(|_, _, w, cx| {
-                                Theme::change(ThemeMode::Dark, Some(w), cx);
+                                preview_theme(ThemeMode::Dark, w, cx);
                                 cx.notify();
                             })),
                     ),
@@ -210,49 +211,70 @@ impl Dashboard {
             cx,
         )
     }
-    pub(super) fn add_form(&self, cx: &mut Context<Self>) -> Div {
-        let categories = row()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                Button::new("auto")
-                    .label("自动识别")
-                    .small()
-                    .disabled(self.submitting)
-                    .when(self.category.is_none(), |b| b.primary())
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.category = None;
-                        cx.notify();
-                    })),
-            )
-            .children(self.list.categories.iter().enumerate().map(|(i, cat)| {
-                let key = cat.key.clone();
-                Button::new(("choice", i))
-                    .small()
-                    .label(cat.label().to_owned())
-                    .disabled(self.submitting)
-                    .when(self.category.as_ref() == Some(&key), |b| b.primary())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.category = Some(key.clone());
-                        cx.notify();
-                    }))
-            }));
+    pub(super) fn add_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let selection = self.category.as_ref().map_or("自动识别", |key| {
+            self.list
+                .categories
+                .iter()
+                .find(|category| &category.key == key)
+                .map_or("分类已不可用", Category::label)
+        });
+        let categories = Button::new("category-picker")
+            .debug_selector(|| "category-picker".into())
+            .label(selection.to_owned())
+            .accessibility_label(format!("分类：{selection}"))
+            .dropdown_caret(true)
+            .disabled(self.submitting)
+            .dropdown_menu({
+                let owner = cx.weak_entity();
+                move |menu, _, cx| {
+                    let choices = owner
+                        .read_with(cx, |v, _| {
+                            let mut choices =
+                                vec![(None, "自动识别".to_owned(), v.category.is_none())];
+                            choices.extend(v.list.categories.iter().map(|cat| {
+                                let key = Some(cat.key.clone());
+                                let selected = v.category == key;
+                                (key, cat.label().to_owned(), selected)
+                            }));
+                            choices
+                        })
+                        .unwrap_or_default();
+                    choices
+                        .into_iter()
+                        .fold(menu, |menu, (key, label, selected)| {
+                            let owner = owner.clone();
+                            menu.item(PopupMenuItem::new(label).checked(selected).on_click(
+                                move |_, _, cx| {
+                                    let _ = owner.update(cx, |v, cx| {
+                                        if !v.submitting
+                                            && !v.closing
+                                            && matches!(v.page, Page::Add)
+                                            && key.as_ref().is_none_or(|k| {
+                                                v.list.categories.iter().any(|c| &c.key == k)
+                                            })
+                                        {
+                                            v.category = key.clone();
+                                            cx.notify();
+                                        }
+                                    });
+                                },
+                            ))
+                        })
+                }
+            });
         let fields = col()
             .gap_4()
             .child(group(
                 "下载地址",
-                Input::new(&self.url)
-                    .cleanable(true)
-                    .disabled(self.submitting),
+                quiet_input(&self.url, "下载地址", self.submitting, window, cx),
             ))
             .child(group(
                 "另存为",
-                Input::new(&self.name)
-                    .cleanable(true)
-                    .disabled(self.submitting),
+                quiet_input(&self.name, "另存为", self.submitting, window, cx),
             ))
-            .child(self.dir_field(cx))
-            .child(group("分类", categories))
+            .child(self.dir_field(window, cx))
+            .child(group("分类", row().w_full().child(categories)))
             .child(group(
                 "开始时间",
                 row().gap_2().children(
