@@ -146,7 +146,7 @@ struct Failure {
     code: Option<String>,
 }
 
-fn parse_snapshot(line: &str) -> Result<List, Issue> {
+pub(crate) fn parse_snapshot(line: &str) -> Result<List, Issue> {
     if line == "denied" {
         return Err(Issue::InvalidEndpoint);
     }
@@ -190,7 +190,7 @@ fn parse<T: serde::de::DeserializeOwned>(line: &str) -> Result<T, String> {
     }
     serde_json::from_str(line).map_err(|_| UNCERTAIN.into())
 }
-fn describe(cmd: &Command, line: &str) -> Result<String, String> {
+pub(crate) fn describe(cmd: &Command, line: &str) -> Result<String, String> {
     match cmd {
         // A plain add is accepted for processing before the engine validates it.
         Command::Add(_) if line == "ok" => Ok("请求已送达，请在列表中确认是否成功添加".into()),

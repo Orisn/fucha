@@ -9,6 +9,7 @@ pub enum Mode {
     Demo,
     Offline,
     Live,
+    Owned,
 }
 
 impl Mode {
@@ -18,7 +19,8 @@ impl Mode {
             [flag] if flag == "--mock" => Ok(Self::Demo),
             [flag] if flag == "--offline" => Ok(Self::Offline),
             [flag] if flag == "--live" => Ok(Self::Live),
-            _ => Err("用法：fucha-gpui [--mock | --offline | --live]（默认模拟）"),
+            [flag] if flag == "--owned-dev" => Ok(Self::Owned),
+            _ => Err("用法：fucha-gpui [--mock | --offline | --live | --owned-dev]（默认模拟）"),
         }
     }
 }

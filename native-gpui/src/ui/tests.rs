@@ -99,7 +99,7 @@ fn filters_and_bulk_controls_at_minimum_size(cx: &mut TestAppContext) {
 fn paired(token: &str, list: List) -> Probe {
     let endpoint = serde_json::from_value(serde_json::json!({"port":9999,"token":token})).unwrap();
     Probe {
-        result: Ok((endpoint, list)),
+        result: Ok((Control::External(endpoint), list)),
         history: BrowserHistory {
             edge: EdgeHistory::Seen,
             browsers: vec!["Microsoft Edge".into()],

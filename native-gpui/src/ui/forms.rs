@@ -85,6 +85,9 @@ impl Dashboard {
     }
 
     fn dir_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if self.mode == Mode::Owned {
+            return group("保存目录", hint("浮槎开发版专用目录", cx));
+        }
         group(
             "保存目录",
             row()
@@ -309,7 +312,11 @@ impl Dashboard {
         );
         panel(
             "添加下载",
-            "支持 HTTP、HTTPS、FTP 和磁力链接。",
+            if self.mode == Mode::Owned {
+                "内置核心开发版支持 HTTP、HTTPS、FTP；暂不支持磁力链接。"
+            } else {
+                "支持 HTTP、HTTPS、FTP 和磁力链接。"
+            },
             fields,
             buttons,
             &self.status,
@@ -405,10 +412,16 @@ impl Dashboard {
 
     pub(super) fn connection(&self, cx: &mut Context<Self>) -> Div {
         let offline = self.mode == Mode::Offline;
+        let owned = self.mode == Mode::Owned;
         let (title, message) = if offline {
             ("尚未连接下载核心", "这是离线预览，不会访问任何本机核心。")
         } else if let Some(issue) = self.issue {
             (issue.title(), issue.guidance())
+        } else if owned {
+            (
+                "正在启动浮槎内置核心…",
+                "只连接同目录的浮槎核心，不会查找旧 MDM。",
+            )
         } else {
             (
                 "正在连接本机 MDM…",
@@ -452,7 +465,7 @@ impl Dashboard {
                         .pt_4()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .child(self.edge_summary(cx))
+                        .when(!owned, |col| col.child(self.edge_summary(cx)))
                         .child(
                             row()
                                 .gap_3()
@@ -464,7 +477,14 @@ impl Dashboard {
                                         .disabled(self.polling)
                                         .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
                                 )
-                                .child(hint("也会自动重试连接", cx)),
+                                .child(hint(
+                                    if owned {
+                                        "进程退出后请重启浮槎"
+                                    } else {
+                                        "也会自动重试连接"
+                                    },
+                                    cx,
+                                )),
                         ),
                 )
             });

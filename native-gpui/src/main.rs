@@ -8,6 +8,7 @@ mod connection;
 mod demo;
 mod ipc;
 mod model;
+mod owned;
 mod settings;
 mod ui;
 

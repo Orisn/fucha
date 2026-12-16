@@ -1,9 +1,9 @@
 use crate::{
     chrome,
-    connection::{BrowserHistory, EdgeHistory, Issue, Probe},
+    connection::{BrowserHistory, Control, EdgeHistory, Issue, Probe},
     demo,
-    ipc::Endpoint,
     model::*,
+    owned::Owned,
     settings::Preferences,
 };
 use gpui::{
@@ -59,7 +59,8 @@ pub struct Dashboard {
     browser_history: BrowserHistory,
     arrivals: Arrivals,
     next_id: u64,
-    endpoint: Option<Arc<Endpoint>>,
+    endpoint: Option<Arc<Control>>,
+    owned: Option<Arc<Owned>>,
     issue: Option<Issue>,
     status: String,
     polling: bool,
@@ -183,6 +184,7 @@ impl Dashboard {
             arrivals: Arrivals::default(),
             next_id,
             endpoint: None,
+            owned: (mode == Mode::Owned).then(Owned::background),
             issue: None,
             status,
             polling: false,
@@ -219,7 +221,7 @@ impl Dashboard {
                 demo::tick(&mut self.list);
                 cx.notify();
             }
-            Mode::Live => self.refresh(cx),
+            Mode::Live | Mode::Owned => self.refresh(cx),
             _ => {}
         }
     }
@@ -232,7 +234,7 @@ impl Dashboard {
             && (self.mode == Mode::Demo || (self.endpoint.is_some() && self.issue.is_none()))
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.mode != Mode::Live || self.polling || self.submitting {
+        if !matches!(self.mode, Mode::Live | Mode::Owned) || self.polling || self.submitting {
             return;
         }
         self.polling = true;
@@ -242,7 +244,20 @@ impl Dashboard {
             cx.notify();
         }
         let revision = self.revision;
-        let task = cx.background_spawn(async { Probe::check() });
+        let mode = self.mode;
+        let owned = self.owned.clone();
+        let task = cx.background_spawn(async move {
+            match mode {
+                Mode::Owned => match owned {
+                    Some(client) => Probe::owned(client),
+                    None => Probe {
+                        result: Err(Issue::OwnedUnavailable),
+                        history: BrowserHistory::default(),
+                    },
+                },
+                _ => Probe::check(),
+            }
+        });
         cx.spawn(async move |weak, cx| {
             let probe = task.await;
             let _ = weak.update(cx, |view, cx| {
@@ -360,10 +375,18 @@ impl Dashboard {
             category: self.category.clone(),
             later: self.later,
         };
-        if let Err(error) = add.validate() {
-            self.status = error;
-            cx.notify();
-            return;
+        match add.validate() {
+            Err(error) => {
+                self.status = error;
+                cx.notify();
+                return;
+            }
+            Ok(url) if self.mode == Mode::Owned && url.scheme() == "magnet" => {
+                self.status = "内置核心开发版暂不支持磁力链接".into();
+                cx.notify();
+                return;
+            }
+            Ok(_) => {}
         }
         if let Some(key) = &add.category
             && !self.list.categories.iter().any(|c| &c.key == key)
@@ -404,6 +427,8 @@ impl Dashboard {
         self.close_panel(cx);
         self.status = if self.mode == Mode::Live {
             "已保存原生端偏好"
+        } else if self.mode == Mode::Owned {
+            "已保存本次开发会话的界面偏好"
         } else {
             "已保存本次模拟偏好，退出后重置"
         }
@@ -459,12 +484,13 @@ impl Render for Dashboard {
                 focus.focus(window, cx);
             }
         }
-        let body =
-            if self.mode == Mode::Offline || (self.mode == Mode::Live && self.endpoint.is_none()) {
-                self.connection(cx)
-            } else {
-                self.home(window, cx)
-            };
+        let body = if self.mode == Mode::Offline
+            || (matches!(self.mode, Mode::Live | Mode::Owned) && self.endpoint.is_none())
+        {
+            self.connection(cx)
+        } else {
+            self.home(window, cx)
+        };
         let panel = panel_open.then(|| self.panel(window, cx));
         let mode = match self.mode {
             Mode::Demo => "模拟模式 · 不会下载或写入磁盘",
@@ -472,6 +498,9 @@ impl Render for Dashboard {
             Mode::Live if self.issue.is_some() => self.issue.unwrap().title(),
             Mode::Live if self.endpoint.is_none() => "正在连接本机核心",
             Mode::Live => "已连接本机 MDM",
+            Mode::Owned if self.issue.is_some() => self.issue.unwrap().title(),
+            Mode::Owned if self.endpoint.is_none() => "正在启动浮槎内置核心",
+            Mode::Owned => "浮槎内置核心 · 开发模式",
         };
         col()
             .relative()

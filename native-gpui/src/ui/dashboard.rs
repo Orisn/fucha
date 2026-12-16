@@ -664,7 +664,7 @@ impl Dashboard {
         &mut self,
         id: u64,
         action: Action,
-        expected: &Option<Arc<Endpoint>>,
+        expected: &Option<Arc<Control>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -693,7 +693,7 @@ impl Dashboard {
         );
     }
 
-    fn reveal_row(&mut self, id: u64, expected: &Option<Arc<Endpoint>>, cx: &mut Context<Self>) {
+    fn reveal_row(&mut self, id: u64, expected: &Option<Arc<Control>>, cx: &mut Context<Self>) {
         if !self.ready()
             || self.mode != Mode::Live
             || self.endpoint != *expected

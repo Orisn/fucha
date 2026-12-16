@@ -1,6 +1,10 @@
 //! Read-only diagnostics. The browser stamp and IPC endpoint use one data directory.
-use crate::{ipc::Endpoint, model::List};
-use std::{io, path::Path};
+use crate::{
+    ipc::Endpoint,
+    model::{Command, List},
+    owned::Owned,
+};
+use std::{io, path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Issue {
@@ -9,6 +13,7 @@ pub enum Issue {
     Disconnected,
     ApiOff,
     NoAnswer,
+    OwnedUnavailable,
 }
 impl Issue {
     pub fn title(self) -> &'static str {
@@ -18,6 +23,7 @@ impl Issue {
             Self::Disconnected => "连不上本机 MDM",
             Self::ApiOff => "MDM 自动化 API 未开启",
             Self::NoAnswer => "MDM 暂未返回下载列表",
+            Self::OwnedUnavailable => "浮槎内置核心未连通",
         }
     }
     pub fn guidance(self) -> &'static str {
@@ -29,6 +35,9 @@ impl Issue {
             Self::Disconnected => "请确认 MDM 仍在运行，然后重试。",
             Self::ApiOff => "在 MDM 设置里手动开启 Automation API，浮槎不会代你开启。",
             Self::NoAnswer => "请确认 MDM 没有卡住，再重试读取列表。",
+            Self::OwnedUnavailable => {
+                "检查开发版：同目录需要匹配的内置核心，请重启；不会转接已安装的 MDM。"
+            }
         }
     }
 }
@@ -106,12 +115,42 @@ impl BrowserHistory {
     }
 }
 
+pub enum Control {
+    External(Endpoint),
+    Owned(Arc<Owned>),
+}
+impl PartialEq for Control {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::External(a), Self::External(b)) => a == b,
+            (Self::Owned(a), Self::Owned(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for Control {}
+impl Control {
+    pub fn send(&self, cmd: &Command) -> Result<String, String> {
+        match self {
+            Self::External(endpoint) => endpoint.send(cmd),
+            Self::Owned(child) => child.send(cmd),
+        }
+    }
+}
+
 pub struct Probe {
-    pub result: Result<(Endpoint, List), Issue>,
+    pub result: Result<(Control, List), Issue>,
     pub history: BrowserHistory,
 }
 
 impl Probe {
+    pub fn owned(client: Arc<Owned>) -> Self {
+        let result = client.snapshot().map(|list| (Control::Owned(client), list));
+        Self {
+            result,
+            history: BrowserHistory::default(),
+        }
+    }
     pub fn check() -> Self {
         match crate::ipc::data_dir() {
             Ok(dir) => Self::in_directory(&dir, Endpoint::snapshot),
@@ -123,8 +162,9 @@ impl Probe {
     }
 
     fn in_directory(dir: &Path, snapshot: impl FnOnce(&Endpoint) -> Result<List, Issue>) -> Self {
-        let result = Endpoint::read_in(dir)
-            .and_then(|endpoint| snapshot(&endpoint).map(|list| (endpoint, list)));
+        let result = Endpoint::read_in(dir).and_then(|endpoint| {
+            snapshot(&endpoint).map(|list| (Control::External(endpoint), list))
+        });
         Self {
             result,
             history: BrowserHistory::in_directory(dir),
