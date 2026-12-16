@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Output,
-    [string] $Toolchain = '1.100.1'
+    [string] $Toolchain = '1.100.1',
+    [string] $Version = ''
 )
 
 Set-StrictMode -Version Latest
@@ -11,9 +12,18 @@ $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $app = Join-Path $repo 'native-gpui'
-$versionFile = Join-Path $app 'preview-0.1.0-release.txt'
-if ((Get-Content $versionFile -Raw).Trim() -ne 'gpui-preview-0.1.0') { throw 'Preview marker mismatch' }
-$archiveName = 'Fucha-GPUI-Preview-0.1.0-windows-x64.zip'
+$cargoToml = Get-Content -LiteralPath (Join-Path $app 'Cargo.toml') -Raw
+$versionMatch = [regex]::Match($cargoToml, '(?ms)^\[package\]\s*.*?^version\s*=\s*"([^"]+)"')
+if (-not $versionMatch.Success) { throw 'native-gpui/Cargo.toml is missing the package version' }
+$manifestVersion = $versionMatch.Groups[1].Value
+$releaseVersion = if ($Version) { $Version } else { $manifestVersion }
+if ($releaseVersion -ne $manifestVersion) {
+    throw "Requested version $releaseVersion does not match Cargo.toml version $manifestVersion"
+}
+if ($releaseVersion -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+    throw "Unsupported release version: $releaseVersion"
+}
+$archiveName = "Fucha-GPUI-Preview-$releaseVersion-windows-x64.zip"
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $dist = (Resolve-Path $Output).Path
 $archive = Join-Path $dist $archiveName
@@ -108,6 +118,7 @@ try {
     $sourceSha = (git -C $repo rev-parse HEAD).Trim()
     Assert-Exit 'Reading build commit'
     Set-Content -LiteralPath (Join-Path $stage 'SOURCE.txt') -Encoding ascii -Value @(
+        "Version: $releaseVersion"
         "Build commit: $sourceSha"
         "Source: https://github.com/Orisn/fucha/tree/$sourceSha/native-gpui"
         "Source archive: https://github.com/Orisn/fucha/archive/$sourceSha.zip"

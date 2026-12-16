@@ -2,12 +2,29 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Preferences {
     pub directory: String,
     pub dark: bool,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+}
+
+fn default_auto_update() -> bool {
+    true
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            directory: String::new(),
+            dark: false,
+            reduced_motion: false,
+            auto_update: true,
+        }
+    }
 }
 
 fn file() -> Option<PathBuf> {
@@ -17,18 +34,33 @@ fn file() -> Option<PathBuf> {
             .join("preferences.json"),
     )
 }
+fn read_preferences() -> Result<Preferences, String> {
+    let path = file().ok_or("找不到系统配置目录")?;
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
+        Err(_) => return Err("无法读取原生端偏好，已使用默认值".into()),
+    };
+    serde_json::from_slice(&data).map_err(|_| "原生端偏好格式错误，已使用默认值".into())
+}
+
 impl Preferences {
     pub fn load() -> Result<Self, String> {
-        let path = file().ok_or("找不到系统配置目录")?;
-        let data = match std::fs::read(path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(_) => return Err("无法读取原生端偏好，已使用默认值".into()),
-        };
-        let prefs: Self =
-            serde_json::from_slice(&data).map_err(|_| "原生端偏好格式错误，已使用默认值")?;
+        let prefs = read_preferences()?;
         crate::model::check_dir(&prefs.directory)?;
         Ok(prefs)
+    }
+
+    pub fn load_auto_update() -> bool {
+        read_preferences()
+            .map(|prefs| prefs.auto_update)
+            .unwrap_or(true)
+    }
+
+    pub fn save_auto_update(auto_update: bool) -> Result<(), String> {
+        let mut prefs = read_preferences().unwrap_or_default();
+        prefs.auto_update = auto_update;
+        prefs.save()
     }
     pub fn save(&self) -> Result<(), String> {
         let path = file().ok_or("找不到系统配置目录")?;
@@ -40,5 +72,20 @@ impl Preferences {
         tmp.as_file().sync_all().map_err(fail)?;
         tmp.persist(path).map_err(|_| "无法保存原生端偏好")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_preferences_enable_auto_update_by_default() {
+        let prefs: Preferences = serde_json::from_str(r#"{"directory":"","dark":false}"#).unwrap();
+        assert!(prefs.auto_update);
+        assert!(Preferences::default().auto_update);
+        let accepted: Preferences =
+            serde_json::from_str(r#"{"directory":"","dark":false,"auto_update":false}"#).unwrap();
+        assert!(!accepted.auto_update);
     }
 }

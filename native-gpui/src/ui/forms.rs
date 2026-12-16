@@ -66,6 +66,44 @@ fn group(title: &'static str, ctrl: impl IntoElement) -> Div {
 }
 
 impl Dashboard {
+    fn update_summary(&self) -> String {
+        match &self.update {
+            UpdateState::Idle => {
+                format!("当前版本 v{}，尚未检查更新。", updater::CURRENT_VERSION)
+            }
+            UpdateState::Checking => "正在检查 GitHub Releases…".into(),
+            UpdateState::UpToDate => {
+                format!("当前版本 v{}，已是最新版本。", updater::CURRENT_VERSION)
+            }
+            UpdateState::Available(release) => format!(
+                "发现新版本 v{}（当前 v{}）。",
+                release.version,
+                updater::CURRENT_VERSION
+            ),
+            UpdateState::Downloading(release) => {
+                format!("正在下载并校验 v{}…", release.version)
+            }
+            UpdateState::Staged(release, _) => {
+                format!("新版本 v{} 已下载并校验，可以重启更新。", release.version)
+            }
+            UpdateState::Applying(release) => {
+                format!("正在安装 v{}，程序即将重启…", release.version)
+            }
+            UpdateState::Error(error) => format!("更新失败：{error}"),
+        }
+    }
+
+    fn update_action_label(&self) -> String {
+        match &self.update {
+            UpdateState::Checking => "正在检查…".into(),
+            UpdateState::Downloading(release) => format!("正在下载 v{}…", release.version),
+            UpdateState::Applying(release) => format!("正在安装 v{}…", release.version),
+            UpdateState::Staged(release, _) => format!("重启并更新 v{}", release.version),
+            UpdateState::Available(_) => "下载更新".into(),
+            UpdateState::Idle | UpdateState::UpToDate | UpdateState::Error(_) => "检查更新".into(),
+        }
+    }
+
     fn back(&self, cx: &mut Context<Self>) -> Button {
         Button::new("cancel")
             .debug_selector(|| "cancel".into())
@@ -115,6 +153,72 @@ impl Dashboard {
             .child(hint(
                 "仅在原生端新建任务时预填此目录。留空时按下载核心的分类规则保存。",
                 cx,
+            ))
+            .child(group(
+                "版本与更新",
+                col()
+                    .gap_2()
+                    .child(row().gap_2().children(
+                        [(true, "自动更新"), (false, "仅手动")]
+                            .into_iter()
+                            .map(|(enabled, label)| {
+                                Button::new(if enabled {
+                                    "update-auto-on"
+                                } else {
+                                    "update-auto-off"
+                                })
+                                .label(label)
+                                .small()
+                                .toggled(self.draft_auto_update == enabled)
+                                .debug_selector(move || format!("update-auto-{enabled}"))
+                                .when(self.draft_auto_update == enabled, |el| el.primary())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.draft_auto_update = enabled;
+                                    cx.notify();
+                                }))
+                            }),
+                    ))
+                    .child(hint(
+                        if !updater::is_supported() {
+                            "自动更新目前仅支持 Windows x64 预览版。"
+                        } else if self.mode == Mode::Offline {
+                            "离线模式不会访问网络；自动更新会在模拟或连接模式中生效。"
+                        } else if !self.draft_auto_update {
+                            "关闭后只在点击“检查更新”时访问 GitHub。"
+                        } else {
+                            "启动 3 秒后及每 24 小时检查 GitHub Releases；发现新版本后自动下载并校验，由你确认重启安装。"
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "update-status".into())
+                            .child(self.update_summary()),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                Button::new("update-action")
+                                    .debug_selector(|| "update-action".into())
+                                    .label(self.update_action_label())
+                                    .small()
+                                    .disabled(
+                                        !updater::is_supported()
+                                            || self.update.is_busy()
+                                            || self.mode == Mode::Offline,
+                                    )
+                                    .when(
+                                        matches!(
+                                            &self.update,
+                                            UpdateState::Available(_) | UpdateState::Staged(..)
+                                        ),
+                                        |button| button.primary(),
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| view.update_action(cx))),
+                            )
+                            .child(hint("通过 GitHub Releases 获取 Windows x64 更新。", cx)),
+                    ),
             ))
             .child(group(
                 "外观",
@@ -441,6 +545,7 @@ impl Dashboard {
                             v.mode = Mode::Demo;
                             v.list = demo::fixture();
                             v.next_id = v.list.downloads.len() as u64 + 1;
+                            v.maybe_auto_check(cx);
                             cx.notify();
                         })),
                 )

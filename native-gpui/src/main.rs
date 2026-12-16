@@ -10,6 +10,7 @@ mod ipc;
 mod model;
 mod settings;
 mod ui;
+mod updater;
 
 use gpui::{Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_component::{Root, Theme, ThemeMode};
@@ -18,6 +19,7 @@ use settings::Preferences;
 use ui::Dashboard;
 
 fn main() {
+    updater::cleanup_after_update();
     let mode = Mode::parse(&std::env::args().skip(1).collect::<Vec<_>>()).unwrap_or_else(|hint| {
         eprintln!("{hint}");
         std::process::exit(2);
@@ -27,7 +29,13 @@ fn main() {
             Ok(prefs) => (prefs, String::new()),
             Err(error) => (Preferences::default(), error),
         },
-        _ => (Preferences::default(), String::new()),
+        _ => (
+            Preferences {
+                auto_update: Preferences::load_auto_update(),
+                ..Default::default()
+            },
+            String::new(),
+        ),
     };
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)

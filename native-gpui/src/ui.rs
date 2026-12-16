@@ -5,6 +5,7 @@ use crate::{
     ipc::Endpoint,
     model::*,
     settings::Preferences,
+    updater::{self, UpdateState},
 };
 use gpui::{
     App, Div, Entity, FocusHandle, Focusable as _, FontWeight, PathPromptOptions, ScrollStrategy,
@@ -17,7 +18,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -46,6 +47,7 @@ pub struct Dashboard {
     panel_opened_at: Option<Instant>,
     panel_exit_from: f32,
     draft_reduce_motion: bool,
+    draft_auto_update: bool,
     list: List,
     filter: Filter,
     scroll: UniformListScrollHandle,
@@ -65,6 +67,7 @@ pub struct Dashboard {
     polling: bool,
     submitting: bool,
     revision: u64,
+    update: UpdateState,
 }
 
 fn row() -> Div {
@@ -169,6 +172,7 @@ impl Dashboard {
             panel_opened_at: None,
             panel_exit_from: 1.0,
             draft_reduce_motion: prefs.reduced_motion,
+            draft_auto_update: prefs.auto_update,
             list,
             filter: Filter::All,
             scroll: UniformListScrollHandle::default(),
@@ -188,6 +192,7 @@ impl Dashboard {
             polling: false,
             submitting: false,
             revision: 0,
+            update: UpdateState::Idle,
         };
         chrome::sync(window, cx.theme().is_dark());
         #[cfg(target_os = "windows")]
@@ -211,6 +216,29 @@ impl Dashboard {
             }
         })
         .detach();
+        if updater::is_supported() && !cfg!(test) {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                if weak
+                    .update(cx, |view, cx| view.maybe_auto_check(cx))
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(24 * 60 * 60))
+                        .await;
+                    if weak
+                        .update(cx, |view, cx| view.maybe_auto_check(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         view
     }
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -377,37 +405,53 @@ impl Dashboard {
     }
     fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft_reduce_motion = self.prefs.reduced_motion;
+        self.draft_auto_update = self.prefs.auto_update;
         self.open_panel(Page::Settings, window, cx);
         self.status.clear();
         set(&self.directory, &self.prefs.directory, window, cx);
         cx.notify();
     }
     fn save(&mut self, cx: &mut Context<Self>) {
+        let was_auto_update = self.prefs.auto_update;
         let prefs = Preferences {
             directory: value(&self.directory, cx),
             dark: cx.theme().is_dark(),
             reduced_motion: self.draft_reduce_motion,
+            auto_update: self.draft_auto_update,
         };
         if let Err(e) = check_dir(&prefs.directory) {
             self.status = e;
             cx.notify();
             return;
         }
-        if self.mode == Mode::Live
-            && let Err(e) = prefs.save()
-        {
+        let saved = if self.mode == Mode::Live {
+            prefs.save()
+        } else if cfg!(test) {
+            Ok(())
+        } else {
+            Preferences::save_auto_update(prefs.auto_update)
+        };
+        if let Err(e) = saved {
             self.status = e;
             cx.notify();
             return;
         }
         self.prefs = prefs;
-        self.close_panel(cx);
-        self.status = if self.mode == Mode::Live {
-            "已保存原生端偏好"
-        } else {
-            "已保存本次模拟偏好，退出后重置"
+        if !was_auto_update && self.prefs.auto_update && self.mode != Mode::Offline {
+            match self.update.clone() {
+                UpdateState::Available(release) => self.start_update_download(release, cx),
+                UpdateState::Idle | UpdateState::UpToDate | UpdateState::Error(_) => {
+                    self.start_update_check(true, cx);
+                }
+                _ => {}
+            }
         }
-        .into();
+        self.close_panel(cx);
+        self.status = match self.mode {
+            Mode::Live => "已保存原生端偏好".into(),
+            Mode::Demo => "已保存本次模拟偏好；自动更新设置已保留".into(),
+            Mode::Offline => "已保存本次离线偏好；自动更新设置已保留".into(),
+        };
         cx.notify();
     }
 
@@ -442,6 +486,150 @@ impl Dashboard {
         })
         .detach();
     }
+
+    fn auto_update_active(&self) -> bool {
+        updater::is_supported() && self.mode != Mode::Offline && self.prefs.auto_update
+    }
+
+    fn maybe_auto_check(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_update_active() || self.update.is_busy() {
+            return;
+        }
+        if matches!(
+            self.update,
+            UpdateState::Available(_) | UpdateState::Staged(..)
+        ) {
+            return;
+        }
+        self.start_update_check(true, cx);
+    }
+
+    fn start_update_check(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        if !updater::is_supported() || self.mode == Mode::Offline || self.update.is_busy() {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        let task = cx.background_spawn(async { updater::check_latest() });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| match result {
+                Ok(Some(release)) => {
+                    view.update = UpdateState::Available(release.clone());
+                    if automatic && view.auto_update_active() {
+                        view.start_update_download(release, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                Ok(None) => {
+                    view.update = UpdateState::UpToDate;
+                    cx.notify();
+                }
+                Err(error) => {
+                    view.update = UpdateState::Error(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(&mut self, release: updater::Release, cx: &mut Context<Self>) {
+        if !matches!(self.update, UpdateState::Available(_)) {
+            return;
+        }
+        self.update = UpdateState::Downloading(release.clone());
+        cx.notify();
+        let task_release = release.clone();
+        let task = cx.background_spawn(async move { updater::download_and_stage(&task_release) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.update = match result {
+                    Ok(staged) => UpdateState::Staged(release, staged),
+                    Err(error) => UpdateState::Error(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_staged_update(
+        &mut self,
+        release: updater::Release,
+        staged: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update.is_busy() {
+            return;
+        }
+        self.update = UpdateState::Applying(release.clone());
+        cx.notify();
+        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        let task = cx.background_spawn(async move {
+            updater::apply_staged_and_restart(&staged, &release, &args)
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| match result {
+                Ok(()) => {
+                    view.status = "已启动新版本".into();
+                    cx.notify();
+                    cx.quit();
+                }
+                Err(error) => {
+                    view.update = UpdateState::Error(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_action(&mut self, cx: &mut Context<Self>) {
+        if !updater::is_supported() || self.mode == Mode::Offline {
+            return;
+        }
+        match self.update.clone() {
+            UpdateState::Idle | UpdateState::UpToDate | UpdateState::Error(_) => {
+                self.start_update_check(false, cx);
+            }
+            UpdateState::Available(release) => self.start_update_download(release, cx),
+            UpdateState::Staged(release, staged) => {
+                self.apply_staged_update(release, staged, cx);
+            }
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Applying(_) => {}
+        }
+    }
+
+    fn update_footer_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        match &self.update {
+            UpdateState::Available(release) => {
+                let label = format!("下载更新 v{}", release.version);
+                Some(
+                    Button::new("footer-update-download")
+                        .debug_selector(|| "footer-update-download".into())
+                        .xsmall()
+                        .label(label)
+                        .on_click(cx.listener(|view, _, _, cx| view.update_action(cx))),
+                )
+            }
+            UpdateState::Staged(release, _) => {
+                let label = format!("重启更新 v{}", release.version);
+                Some(
+                    Button::new("footer-update-restart")
+                        .debug_selector(|| "footer-update-restart".into())
+                        .xsmall()
+                        .primary()
+                        .label(label)
+                        .on_click(cx.listener(|view, _, _, cx| view.update_action(cx))),
+                )
+            }
+            _ => None,
+        }
+    }
 }
 
 mod dashboard;
@@ -452,12 +640,11 @@ pub(crate) use panels::init;
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel_open = !matches!(self.page, Page::List);
-        if !panel_open {
-            if let Some(focus) = self.previous_focus.take()
-                && focus.is_rendered(window)
-            {
-                focus.focus(window, cx);
-            }
+        if !panel_open
+            && let Some(focus) = self.previous_focus.take()
+            && focus.is_rendered(window)
+        {
+            focus.focus(window, cx);
         }
         let body =
             if self.mode == Mode::Offline || (self.mode == Mode::Live && self.endpoint.is_none()) {
@@ -467,12 +654,13 @@ impl Render for Dashboard {
             };
         let panel = panel_open.then(|| self.panel(window, cx));
         let mode = match self.mode {
-            Mode::Demo => "模拟模式 · 不会下载或写入磁盘",
+            Mode::Demo => "模拟模式 · 不连接下载核心",
             Mode::Offline => "离线预览 · 不会连接本机核心",
             Mode::Live if self.issue.is_some() => self.issue.unwrap().title(),
             Mode::Live if self.endpoint.is_none() => "正在连接本机核心",
             Mode::Live => "已连接本机 MDM",
         };
+        let update_button = self.update_footer_button(cx);
         col()
             .relative()
             .size_full()
@@ -496,6 +684,7 @@ impl Render for Dashboard {
                             .text_xs()
                             .child(self.status.clone()),
                     )
+                    .children(update_button)
                     .when(!self.status.is_empty() && !self.submitting, |el| {
                         el.child(
                             Button::new("clear")

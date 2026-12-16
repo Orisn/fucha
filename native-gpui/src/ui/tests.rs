@@ -74,6 +74,19 @@ fn confirmation_and_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn auto_update_preference_can_be_toggled_in_settings(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    click(cx, "settings");
+    click(cx, "update-auto-false");
+    click(cx, "prefs-save");
+    view.read_with(cx, |v, _| assert!(!v.prefs.auto_update));
+    click(cx, "settings");
+    click(cx, "update-auto-true");
+    click(cx, "prefs-save");
+    view.read_with(cx, |v, _| assert!(v.prefs.auto_update));
+}
+
+#[gpui::test]
 fn filters_and_bulk_controls_at_minimum_size(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx, Mode::Demo);
     cx.simulate_resize(size(px(900.), px(560.)));

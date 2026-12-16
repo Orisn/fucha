@@ -26,6 +26,7 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 - 单项暂停、继续或重试，队列启停；全部暂停、全部继续、清理已完成。**批量操作作用于全部任务，不限当前筛选**。移除记录和删除磁盘文件分开，均需确认。运行中的任务需先暂停。
 - 浅色/深色偏好，保存目录预填；真实模式有系统目录选择器、文件定位和本机浏览器扩展接管记录。偏好仅保存到系统配置目录下的 `fucha-gpui/preferences.json`，不会改写核心设置。
 - 断线保留旧列表、禁用写入并定时重连。核心连接身份改变时取消待确认操作；写请求不自动重试。
+- **自动更新（Windows x64 预览）**：默认模拟模式（含双击启动）与 `--live` 模式默认在启动约 3 秒后检查一次 GitHub Releases，并在运行期间每 24 小时检查一次；可在设置中改为“仅手动”或点击“检查更新”。“自动更新/仅手动”会持久化到 `fucha-gpui/preferences.json`。发现新版本后自动下载并校验发布摘要（或 `SHA256SUMS.txt`），解包后检查 PE 是否为 Windows AMD64 GUI 程序，再暂存到 `%LOCALAPPDATA%\fucha-gpui\updates`。GitHub API 受限时会回退到 `releases.atom`，继续用 `SHA256SUMS.txt` 校验更新包。不会擅自重启：点击“重启并更新”后替换当前目录中的发布文件并启动新版本；新进程若启动后立即退出会自动回滚，旧文件以 `.fucha-old` 暂存并在启动后清理。`--offline` 模式不会访问网络。
 
 ## 接入边界
 
@@ -37,6 +38,10 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 
 依赖：[GPUI 0.3.0](https://docs.rs/gpui/0.3.0/gpui/) · [上游实现](https://github.com/zed-industries/gpui) · [GPUI Component 1.0](https://docs.rs/gpui-component/1.0.0/gpui_component/)。
 许可沿用仓库 GPL-3.0-or-later；图标由 gpui-kit-assets 提供，分发二进制时请保留依赖的许可声明。
+
+### 发布新的 Windows 预览
+
+先递增 `native-gpui/Cargo.toml` 的 `version`、同步更新 `Cargo.lock` 并合入 `main`，再在 GitHub Actions 手动运行 `Fucha GPUI Windows Preview`（可选填写同一版本做额外校验）。工作流会生成 `Fucha-GPUI-Preview-<version>-windows-x64.zip` 与 `SHA256SUMS.txt`，并发布 `gpui-preview-<version>` prerelease；客户端据此发现更新，已存在的同版本 tag 不会覆盖。
 
 ### Microsoft Edge 与浮槎
 

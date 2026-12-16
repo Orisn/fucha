@@ -1,10 +1,9 @@
-浮槎 · GPUI 原生预览 0.1.0
+浮槎 · GPUI 原生预览（Windows x64）
 Windows x64 便携 ZIP
 
-1. 解压整个 ZIP。双击 fucha-gpui.exe 打开模拟下载列表；不需要安装 MDM，不会发起下载。
+1. 解压整个 ZIP。双击 fucha-gpui.exe 打开模拟下载列表；不需要安装 MDM，不会发起任务下载。模拟模式默认会检查并下载应用更新，可在设置里改为“仅手动”。
 2. 要接管真实下载，先单独安装并启动 Mister Download Manager（MDM）。在 MDM 中开启 Automation API，再双击 Connect-to-MDM.cmd。这个模式可以影响真实下载任务，请先用不重要的文件试用。
 3. Edge 继续使用 MDM 自带的浏览器扩展。扩展转交给 MDM 的任务会出现在浮槎里；顶栏的“本次新增”可以查看连接后加入的任务。浮槎只显示扩展的历史联络记录，并不检测实时接管。
-4. 要退出，直接关闭浮槎窗口。这个预览不是安装器，不会更新、替代或关闭 MDM。
+4. 要退出，关闭浮槎窗口即可。这个预览不是 MDM 安装器，不会替代或关闭 MDM；应用自身可在你确认后重启更新。
 
-便携预览未进行 Authenticode 签名。只从仓库对应的 GitHub Release 下载，并用该发布的 SHA256SUMS.txt 核验 ZIP。
-SOURCE.txt 记录当前版本的源码和构建提交。LICENSE.txt 及 ThirdParty 文件夹包含许可与依赖信息。
+便携预览未进行 Authenticode 签名。只从仓库对应的 GitHub Release 下载，并用该发布的摘要或 SHA256SUMS.txt 核验更新 ZIP。SOURCE.txt 记录当前版本的源码和构建提交；LICENSE.txt 及 ThirdParty 文件夹包含许可与依赖信息。
