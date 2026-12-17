@@ -1,0 +1,34 @@
+# Deliberately not under .github/workflows. Review this source before staging exactly once
+# as .github/workflows/fucha-standalone-validation.yml on fucha-standalone-verify only.
+name: Fucha standalone Windows acceptance
+on:
+  push:
+    branches: [fucha-standalone-verify]
+permissions: {}
+concurrency:
+  group: fucha-standalone-verify
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'Orisn/fucha' && github.ref == 'refs/heads/fucha-standalone-verify'
+    runs-on: windows-2025
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
+      - name: Check the real Core and GUI pair without installed MDM
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: ./native-gpui/tools/verify-owned-windows.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-owned-proof')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fucha-standalone-proof-only
+          path: ${{ runner.temp }}/fucha-owned-proof/*.txt
+          if-no-files-found: error
+          retention-days: 3

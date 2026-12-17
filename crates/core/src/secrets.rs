@@ -518,7 +518,51 @@ fn service() -> String {
         .unwrap_or_else(|| SERVICE.to_owned())
 }
 
+pub use crate::credential_startup::CredentialModeAlreadySelected;
+
+static STARTUP: crate::credential_startup::Startup = crate::credential_startup::Startup::new();
+
+/// Select a no-op credential backend before any vault or settings credential operation.
+/// A caller must stop on error: another operation already chose this process's mode.
+pub fn install_disabled() -> Result<(), CredentialModeAlreadySelected> {
+    STARTUP.disable()
+}
+
+/// Claims the legacy default if no startup policy has yet been selected. This checks policy
+/// without initializing any legacy vault, OS storage, or default MDM profile discovery.
+pub(crate) fn allows_legacy() -> bool {
+    STARTUP.allows_legacy()
+}
+
+struct Disabled;
+
+impl Store for Disabled {
+    fn probe(&self, _: &str) -> Result<(), Fault> {
+        Err(Fault::Missing)
+    }
+    fn read(&self, _: &str, _: &str) -> Result<Option<String>, Fault> {
+        Ok(None)
+    }
+    fn write(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), Fault> {
+        Err(Fault::Missing)
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), Fault> {
+        Err(Fault::Missing)
+    }
+    fn list(&self, _: &str) -> Result<Vec<String>, Fault> {
+        Ok(Vec::new())
+    }
+}
+
+fn disabled_vault() -> &'static Arc<Vault> {
+    static VAULT: OnceLock<Arc<Vault>> = OnceLock::new();
+    VAULT.get_or_init(|| Arc::new(Vault::new(Box::new(Disabled), "", "", false, false)))
+}
+
 fn global() -> &'static Arc<Vault> {
+    if !allows_legacy() {
+        return disabled_vault();
+    }
     static VAULT: OnceLock<Arc<Vault>> = OnceLock::new();
     VAULT.get_or_init(|| {
         // Unit tests never touch the system's keychain through the settings.
@@ -547,12 +591,18 @@ thread_local! {
 
 /// The vault in use: this thread's test vault, else this process's.
 fn current() -> &'static Vault {
+    if !allows_legacy() {
+        return disabled_vault();
+    }
     TEST.with(|t| *t.borrow())
         .map_or_else(|| &**global(), |v| v)
 }
 
 /// The vault the settings use (in a test, the one it set on its thread).
 pub fn vault() -> Arc<Vault> {
+    if !allows_legacy() {
+        return disabled_vault().clone();
+    }
     TEST.with(|t| *t.borrow())
         .map_or_else(|| global().clone(), Arc::clone)
 }
@@ -602,25 +652,30 @@ pub fn is_prepared() -> bool {
     PREPARED.with(std::cell::Cell::get)
 }
 
-/// A reference's secret, or None when no vault is installed.
+/// A reference's secret, or None when credentials are disabled.
 pub fn open(stored: &str) -> Option<String> {
-    Some(current().open(stored))
+    allows_legacy().then(|| current().open(stored))
 }
 
-/// A save's pass over the secrets, or None when no vault is installed.
+/// A save's pass over the secrets, or None when credentials are disabled.
 pub fn pass() -> Option<Pass<'static>> {
-    Some(current().pass())
+    allows_legacy().then(|| current().pass())
 }
 
 /// The list was written: entries it no longer refers to may go.
 pub fn after_write() {
-    current().after_write();
+    if allows_legacy() {
+        current().after_write();
+    }
 }
 
 /// `--forget-sign-ins` (the Windows uninstaller runs it when the user chose to remove the data
 /// too): every entry of MDM's service goes, whichever data folder wrote it. Nothing else is
 /// touched.
 pub fn forget_all() -> std::process::ExitCode {
+    if !allows_legacy() {
+        return std::process::ExitCode::FAILURE;
+    }
     match Vault::new(Box::new(System), &service(), "", true, false).forget_all() {
         Ok(n) => {
             println!("{n} sign-in(s) removed from the keychain");

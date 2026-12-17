@@ -9,6 +9,11 @@ rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
 
+# In developer and acceptance builds only. Published GPUI preview uses the old channel.
+[features]
+standalone = []
+owned-acceptance = ["standalone"]
+
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }

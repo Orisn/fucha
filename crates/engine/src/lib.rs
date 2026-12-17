@@ -1,5 +1,8 @@
 //! Mister Download Manager download engine. See notes/ENGINE.md.
 
+#[cfg(feature = "loopback-fixture")]
+mod fixture_scope;
+
 pub mod disk;
 pub mod dns;
 pub mod download;

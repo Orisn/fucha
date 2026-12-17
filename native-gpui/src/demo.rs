@@ -293,7 +293,15 @@ mod tests {
 
     #[test]
     fn safe_launch_and_supported_addresses() {
-        assert_eq!(Mode::parse(&[]).unwrap(), Mode::Demo);
+        assert_eq!(
+            Mode::parse(&[]).unwrap(),
+            if cfg!(feature = "standalone") {
+                Mode::Owned
+            } else {
+                Mode::Demo
+            }
+        );
+        assert_eq!(Mode::parse(&["--owned-dev".into()]).unwrap(), Mode::Owned);
         assert!(Mode::parse(&["--live".into(), "--mock".into()]).is_err());
         for url in [
             "file:///tmp/a",

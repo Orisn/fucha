@@ -745,47 +745,82 @@ impl Core {
     /// Start or resume a file download from the parts the app prepared. True once the engine
     /// job is live; false when it couldn't start (the row says why).
     pub fn start_file(&mut self, id: u64, parts: RequestParts, kept: Option<KeptAnswer>) -> bool {
+        self.start_file_with(id, move |item, dest| {
+            let state = state_path(&item.dest);
+            if state.exists() {
+                Download::resume(state, parts.headers, parts.opts)
+            } else {
+                Ok(Download::start_with(
+                    Request {
+                        url: item.url.clone(),
+                        headers: parts.headers,
+                        dest,
+                    },
+                    parts.opts,
+                    kept,
+                ))
+            }
+        })
+    }
+
+    /// Gate the owned-host acceptance fixture at the actual transfer dispatch. The ordinary
+    /// Core and the ordinary shipped executable never enable this test-only entry.
+    #[cfg(feature = "owned-fixture")]
+    pub fn start_file_for_fixture(&mut self, id: u64, listener: std::net::SocketAddrV4) -> bool {
+        self.start_file_with(id, move |item, dest| {
+            let state = state_path(&item.dest);
+            let opts = Options {
+                max_connections: 1,
+                connect_timeout: Duration::from_secs(3),
+                read_timeout: Duration::from_secs(3),
+                save_interval: Duration::from_millis(100),
+                ..Options::default()
+            };
+            if state.exists() {
+                Download::resume_loopback_fixture(state, HeaderMap::new(), opts, listener)
+            } else {
+                Download::start_loopback_fixture(
+                    Request {
+                        url: item.url.clone(),
+                        headers: HeaderMap::new(),
+                        dest,
+                    },
+                    opts,
+                    listener,
+                )
+            }
+        })
+    }
+
+    fn start_file_with(
+        &mut self,
+        id: u64,
+        start: impl FnOnce(&Item, Destination) -> Result<Download, mdm_engine::Error>,
+    ) -> bool {
         self.claim_place(id);
         let rt = self.rt.clone();
         let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
             return false;
         };
         let _guard = rt.enter();
-        // Resume whenever there is something to resume. If that fails, say why and keep the
-        // data: starting over would overwrite it, and that is only ever the user's choice.
-        let state = state_path(&item.dest);
-        let dl = if state.exists() {
-            match Download::resume(state, parts.headers, parts.opts) {
-                Ok(dl) => dl,
-                Err(e) => {
-                    item.status = Status::Error;
-                    item.error = Some(crate::errors::describe(&e));
-                    item.last_try = Some(crate::model::now_stamp());
-                    self.dirty = true;
-                    return false;
-                }
+        if !state_path(&item.dest).exists() && item.dest.parent().is_none_or(Path::is_dir) {
+            item.downloaded = 0;
+        }
+        // The regular MDM host can let the server select a filename. The Fucha-owned
+        // companion supplies a pre-validated fixed basename instead.
+        let dest = match item.dest.parent() {
+            Some(dir) if item.name_from_url => Destination::Dir(dir.to_owned()),
+            _ => Destination::File(item.dest.clone()),
+        };
+        let dl = match start(item, dest) {
+            Ok(dl) => dl,
+            Err(e) => {
+                item.status = Status::Error;
+                item.error = Some(crate::errors::describe(&e));
+                item.last_try = Some(crate::model::now_stamp());
+                self.dirty = true;
+                return false;
             }
-        } else {
-            // Nothing to resume. A missing folder is created by the engine; a removed drive is
-            // reported without touching the progress shown for the data on it.
-            if item.dest.parent().is_none_or(Path::is_dir) {
-                item.downloaded = 0;
-            }
-            // A name nobody gave (the address's guess) is the server's to give: into the folder,
-            // under its Content-Disposition name (#28); the row follows the file made.
-            let dest = match item.dest.parent() {
-                Some(dir) if item.name_from_url => Destination::Dir(dir.to_owned()),
-                _ => Destination::File(item.dest.clone()),
-            };
-            Download::start_with(
-                Request {
-                    url: item.url.clone(),
-                    headers: parts.headers,
-                    dest,
-                },
-                parts.opts,
-                kept,
-            )
         };
         item.note(if item.downloaded > 0 {
             // i18n: event log entry, past tense: the download resumed (just now)

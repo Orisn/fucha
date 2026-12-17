@@ -8,6 +8,10 @@ license.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+# Engineering validation only. No managed route is exposed without a separate supervisor.
+[features]
+loopback-fixture = []
+
 [dependencies]
 bytes.workspace = true
 craft-atomic.workspace = true

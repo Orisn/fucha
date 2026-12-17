@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use reqwest::header::{self, HeaderMap, HeaderValue};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::{Client as HttpClient, RequestBuilder, Response, StatusCode};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -617,6 +617,92 @@ fn post_for(opts: &Options, as_get: bool, headers: &mut HeaderMap) -> Option<Byt
     None
 }
 
+#[derive(Clone, Default)]
+enum TransferScope {
+    #[default]
+    Ordinary,
+    // A future isolated supervisor is the only caller allowed to create this selection.
+    #[cfg(feature = "loopback-fixture")]
+    #[allow(dead_code)]
+    Fixture(crate::fixture_scope::Origin),
+}
+
+impl TransferScope {
+    fn check(&self, opts: &Options, url: &Url) -> Result<(), Error> {
+        #[cfg(feature = "loopback-fixture")]
+        if let Self::Fixture(origin) = self {
+            origin.check_url(url)?;
+            if !matches!(opts.proxy, Proxy::None)
+                || !opts.route.is_any()
+                || !opts.dns.is_system()
+                || !opts.hosts.is_empty()
+                || !opts.extra_roots.is_empty()
+                || opts.unlocker.is_some()
+                || opts.post.is_some()
+                || opts.agent_fallback.is_some()
+                || opts.on_file_created.is_some()
+            {
+                return Err(crate::fixture_scope::boundary());
+            }
+        }
+        #[cfg(not(feature = "loopback-fixture"))]
+        let _ = (opts, url);
+        Ok(())
+    }
+
+    fn check_fresh(&self, opts: &Options, req: &Request, kept: bool) -> Result<(), Error> {
+        self.check(opts, &req.url)?;
+        #[cfg(feature = "loopback-fixture")]
+        if matches!(self, Self::Fixture(_))
+            && (kept || !req.headers.is_empty() || !matches!(req.dest, Destination::File(_)))
+        {
+            return Err(crate::fixture_scope::boundary());
+        }
+        #[cfg(not(feature = "loopback-fixture"))]
+        let _ = kept;
+        Ok(())
+    }
+
+    fn check_resume(
+        &self,
+        opts: &Options,
+        saved: &ResumeState,
+        headers: &HeaderMap,
+    ) -> Result<(), Error> {
+        self.check(opts, &saved.url)?;
+        self.check(opts, &saved.final_url)?;
+        #[cfg(feature = "loopback-fixture")]
+        if matches!(self, Self::Fixture(_)) && !headers.is_empty() {
+            return Err(crate::fixture_scope::boundary());
+        }
+        #[cfg(not(feature = "loopback-fixture"))]
+        let _ = headers;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Client {
+    raw: HttpClient,
+    #[cfg(feature = "loopback-fixture")]
+    scope: TransferScope,
+}
+
+impl Client {
+    // Central boundary for both the first GET/manual page hops and worker range requests.
+    async fn send(&self, builder: RequestBuilder) -> Result<Response, Error> {
+        #[cfg(feature = "loopback-fixture")]
+        if let TransferScope::Fixture(origin) = &self.scope {
+            let request = builder.build()?;
+            origin.check_request(&request)?;
+            let response = self.raw.execute(request).await?;
+            origin.check_response(&response)?;
+            return Ok(response);
+        }
+        Ok(builder.send().await?)
+    }
+}
+
 /// A request for `url` with `headers`: a POST with `post` as its body, else a GET. `agent` is the
 /// download's User-Agent (`Options::user_agent`, the client's default); a site that wants a
 /// browser's gets it instead when `agent` is MDM's default (`request_agent`).
@@ -634,8 +720,8 @@ fn build(
         headers.insert(header::USER_AGENT, HeaderValue::from_static(site));
     }
     let req = match post {
-        Some(body) => client.post(url).body(body.clone()),
-        None => client.get(url),
+        Some(body) => client.raw.post(url).body(body.clone()),
+        None => client.raw.get(url),
     };
     req.headers(headers)
 }
@@ -818,7 +904,7 @@ pub async fn probe_kept(
         None => (url.clone(), headers),
     };
     let seen = Arc::new(crate::server::ServerSeen::default());
-    let client = client(opts, &target, &as_get, &seen)?;
+    let client = client(opts, &target, &as_get, &seen, TransferScope::Ordinary)?;
     // A browser's User-Agent refused (#372): asked once more as MDM.
     let (client, asked) = match get(
         &client,
@@ -833,7 +919,7 @@ pub async fn probe_kept(
         Err(e) if agent_refused(&e) && opts.agent_fallback.is_some() => {
             let mut plain = opts.clone();
             plain.user_agent = opts.agent_fallback.clone().unwrap_or_default();
-            let client = self::client(&plain, &target, &as_get, &seen)?;
+            let client = self::client(&plain, &target, &as_get, &seen, TransferScope::Ordinary)?;
             let asked = get(
                 &client,
                 target,
@@ -882,8 +968,15 @@ pub async fn probe_kept(
 
 /// A client for requests to `url`'s server that aren't downloads (a debrid service's API, #44):
 /// the same proxy, DNS and network adapter as `opts`' downloads.
-pub fn http_client(opts: &Options, url: &Url) -> Result<Client, Error> {
-    client(opts, url, &AsGet::default(), &Default::default())
+pub fn http_client(opts: &Options, url: &Url) -> Result<HttpClient, Error> {
+    client(
+        opts,
+        url,
+        &AsGet::default(),
+        &Default::default(),
+        TransferScope::Ordinary,
+    )
+    .map(|client| client.raw)
 }
 
 /// The file's name: the server's (Content-Disposition), else the service's (#44), else the
@@ -955,7 +1048,7 @@ impl Download {
                 if crate::ftp::is_ftp(&req.url) {
                     run_fresh_ftp(req, opts, sh, cancel).await
                 } else {
-                    run_fresh(req, opts, sh, cancel, kept).await
+                    run_fresh(req, opts, sh, cancel, kept, TransferScope::Ordinary).await
                 }
             };
             run(body, shared)
@@ -979,7 +1072,60 @@ impl Download {
         let saved = ResumeState::load(&state_file).map_err(Error::BadState)?;
         Ok(Download::spawn(saved.url.clone(), move |shared, cancel| {
             run(
-                run_resume(saved, state_file, headers, opts, shared.clone(), cancel),
+                run_resume(
+                    saved,
+                    state_file,
+                    headers,
+                    opts,
+                    shared.clone(),
+                    cancel,
+                    TransferScope::Ordinary,
+                ),
+                shared,
+            )
+        }))
+    }
+
+    /// Non-production fixture entry: if enabled by the build, allow exactly one owned
+    /// numerical loopback endpoint and opt out of proxy/DNS/redirects even within that port.
+    #[cfg(feature = "loopback-fixture")]
+    pub fn start_loopback_fixture(
+        req: Request,
+        opts: Options,
+        listener: std::net::SocketAddrV4,
+    ) -> Result<Download, Error> {
+        let scope = TransferScope::Fixture(crate::fixture_scope::Origin::for_listener(listener)?);
+        scope.check_fresh(&opts, &req, false)?;
+        Ok(Download::spawn(req.url.clone(), move |shared, cancel| {
+            run(
+                run_fresh(req, opts, shared.clone(), cancel, None, scope),
+                shared,
+            )
+        }))
+    }
+
+    /// Same restrictions for saved original/final URLs before an engine task is spawned.
+    #[cfg(feature = "loopback-fixture")]
+    pub fn resume_loopback_fixture(
+        state_file: PathBuf,
+        headers: HeaderMap,
+        opts: Options,
+        listener: std::net::SocketAddrV4,
+    ) -> Result<Download, Error> {
+        let scope = TransferScope::Fixture(crate::fixture_scope::Origin::for_listener(listener)?);
+        let saved = ResumeState::load(&state_file).map_err(Error::BadState)?;
+        scope.check_resume(&opts, &saved, &headers)?;
+        Ok(Download::spawn(saved.url.clone(), move |shared, cancel| {
+            run(
+                run_resume(
+                    saved,
+                    state_file,
+                    headers,
+                    opts,
+                    shared.clone(),
+                    cancel,
+                    scope,
+                ),
                 shared,
             )
         }))
@@ -1327,13 +1473,30 @@ fn client(
     url: &Url,
     as_get: &AsGet,
     seen: &Arc<crate::server::ServerSeen>,
+    scope: TransferScope,
 ) -> Result<Client, Error> {
+    scope.check(opts, url)?;
+    #[cfg(feature = "loopback-fixture")]
+    if matches!(scope, TransferScope::Fixture(_)) {
+        // No ordinary proxy, adapter, DNS, redirect or binding setup is reachable in this branch.
+        let raw = HttpClient::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(crate::fixture_scope::RefuseNames))
+            .connector_layer(crate::server::Timed(seen.clone()))
+            .http1_only()
+            .user_agent(&opts.user_agent)
+            .connect_timeout(opts.connect_timeout)
+            .read_timeout(opts.read_timeout)
+            .build()?;
+        return Ok(Client { raw, scope });
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let route = &opts.route;
     // An IP address in the URL never reaches the resolver, which drops what the chosen adapter
     // can't reach (#35): check it here.
     net::check_url(route, url)?;
-    let builder = Client::builder();
+    let builder = HttpClient::builder();
     // With an adapter chosen, the system's proxy is looked up now, so that it can be checked
     // (and a proxy on this computer recognised) like the others.
     let system = match (&opts.proxy, route.is_any()) {
@@ -1459,7 +1622,7 @@ fn client(
         }))
     };
     seen.set_proxied(proxied);
-    Ok(builder
+    let raw = builder
         // Each connection's opening timed (#140): the download's own, no extra probe.
         .connector_layer(crate::server::Timed(seen.clone()))
         .dns_resolver(Arc::new(dns::Resolver::new(
@@ -1476,7 +1639,12 @@ fn client(
         .pool_max_idle_per_host(opts.connections() as usize)
         .pool_idle_timeout(POOL_IDLE)
         .tcp_nodelay(true)
-        .build()?)
+        .build()?;
+    Ok(Client {
+        raw,
+        #[cfg(feature = "loopback-fixture")]
+        scope,
+    })
 }
 
 /// Runs a download body and records its final state.
@@ -1515,7 +1683,9 @@ async fn run_fresh(
     shared: Arc<Shared>,
     cancel: CancellationToken,
     kept: Option<KeptAnswer>,
+    scope: TransferScope,
 ) -> Result<Outcome, Error> {
+    scope.check_fresh(&opts, &req, kept.is_some())?;
     let mut opts = opts;
     // The first request had to give up the browser's User-Agent (#372).
     let mut asked_as_mdm = false;
@@ -1545,7 +1715,7 @@ async fn run_fresh(
             };
             let as_get = AsGet::default();
             let seen = shared.seen.get_or_init(Default::default).clone();
-            let client0 = client(&opts, &target, &as_get, &seen)?;
+            let client0 = client(&opts, &target, &as_get, &seen, scope.clone())?;
             let (client0, first) = match first_get(&client0, &target, &asked, &opts, shared, cancel)
                 .await
             {
@@ -1556,7 +1726,7 @@ async fn run_fresh(
                     shared.event(
                             "The server refused the browser's User-Agent; asking as Mister Download Manager",
                         );
-                    let client1 = client(&opts, &target, &as_get, &seen)?;
+                    let client1 = client(&opts, &target, &as_get, &seen, scope.clone())?;
                     let first = first_get(&client1, &target, &asked, &opts, shared, cancel).await;
                     (client1, first)
                 }
@@ -1859,7 +2029,13 @@ async fn run_fresh_ftp(
         saved.checksum = opts.checksum.clone();
         let ctx = Arc::new(Ctx {
             // FTP's connections are its own (`ftp`): this client's are none of the server's.
-            client: client(&opts, &req.url, &AsGet::default(), &Default::default())?,
+            client: client(
+                &opts,
+                &req.url,
+                &AsGet::default(),
+                &Default::default(),
+                TransferScope::Ordinary,
+            )?,
             validators: Mutex::new(validators),
             target: Mutex::new(Target {
                 url,
@@ -1908,7 +2084,9 @@ async fn run_resume(
     opts: Options,
     shared: Arc<Shared>,
     cancel: CancellationToken,
+    scope: TransferScope,
 ) -> Result<Outcome, Error> {
+    scope.check_resume(&opts, &saved, &headers)?;
     let mut opts = opts;
     if saved.asked_as_mdm
         && let Some(agent) = opts.agent_fallback.take()
@@ -1936,7 +2114,7 @@ async fn run_resume(
     // (it must still be the same file), else keep the stored one.
     let as_get = AsGet::default();
     let seen = shared.seen.get_or_init(Default::default).clone();
-    let client = client(&opts, &saved.url, &as_get, &seen)?;
+    let client = client(&opts, &saved.url, &as_get, &seen, scope)?;
     // Through a service account (#44), the service is asked for today's link even when the
     // state holds none of its links (the download went directly until now).
     let refreshed = if saved.url != saved.final_url || opts.unlocker.is_some() {
@@ -2397,7 +2575,7 @@ async fn get(
     loop {
         let req = build(client, url.clone(), post, &headers, agent);
         let asked = std::time::Instant::now();
-        let resp = cancellable(cancel, async { Ok(req.send().await?) }).await?;
+        let resp = cancellable(cancel, client.send(req)).await?;
         let took = asked.elapsed();
         let from = resp.url().clone();
         // A redirect between a site's own hosts, which the client leaves (`get_policy`): followed
@@ -2963,7 +3141,7 @@ async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body,
     if let Some(v) = &if_range {
         req = req.header(header::IF_RANGE, v);
     }
-    let resp = cancellable(&ctx.cancel, async { Ok(req.send().await?) }).await?;
+    let resp = cancellable(&ctx.cancel, ctx.client.send(req)).await?;
     if resp.status().is_success() && !ctx.web_page_ok && is_web_page(resp.headers()) {
         return Err(Error::GotWebPage);
     }

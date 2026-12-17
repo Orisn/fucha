@@ -1,9 +1,9 @@
 use crate::{
     chrome,
-    connection::{BrowserHistory, EdgeHistory, Issue, Probe},
+    connection::{BrowserHistory, Control, EdgeHistory, Issue, Probe},
     demo,
-    ipc::Endpoint,
     model::*,
+    owned::Owned,
     settings::Preferences,
     updater::{self, UpdateState},
 };
@@ -61,7 +61,8 @@ pub struct Dashboard {
     browser_history: BrowserHistory,
     arrivals: Arrivals,
     next_id: u64,
-    endpoint: Option<Arc<Endpoint>>,
+    endpoint: Option<Arc<Control>>,
+    owned: Option<Arc<Owned>>,
     issue: Option<Issue>,
     status: String,
     polling: bool,
@@ -187,6 +188,7 @@ impl Dashboard {
             arrivals: Arrivals::default(),
             next_id,
             endpoint: None,
+            owned: (mode == Mode::Owned).then(Owned::background),
             issue: None,
             status,
             polling: false,
@@ -194,6 +196,29 @@ impl Dashboard {
             revision: 0,
             update: UpdateState::Idle,
         };
+        if let Some(owned) = view.owned.clone() {
+            // GPUI's app-quit callback only has 200 ms. Delay the native close until the
+            // bounded companion shutdown has finished instead of killing a file flush.
+            let waiting = std::cell::Cell::new(false);
+            window.on_window_should_close(cx, move |window, cx| {
+                if waiting.replace(true) {
+                    return false;
+                }
+                let handle = window.window_handle();
+                let owned = owned.clone();
+                let stop = cx
+                    .background_executor()
+                    .spawn(async move { owned.shutdown() });
+                cx.spawn(async move |cx| {
+                    let _ = stop.await;
+                    cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                })
+                .detach();
+                false
+            });
+        }
         chrome::sync(window, cx.theme().is_dark());
         #[cfg(target_os = "windows")]
         {
@@ -216,7 +241,7 @@ impl Dashboard {
             }
         })
         .detach();
-        if updater::is_supported() && !cfg!(test) {
+        if view.preview_updates_supported() && !cfg!(test) {
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 if weak
@@ -247,7 +272,7 @@ impl Dashboard {
                 demo::tick(&mut self.list);
                 cx.notify();
             }
-            Mode::Live => self.refresh(cx),
+            Mode::Live | Mode::Owned => self.refresh(cx),
             _ => {}
         }
     }
@@ -260,7 +285,7 @@ impl Dashboard {
             && (self.mode == Mode::Demo || (self.endpoint.is_some() && self.issue.is_none()))
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.mode != Mode::Live || self.polling || self.submitting {
+        if !matches!(self.mode, Mode::Live | Mode::Owned) || self.polling || self.submitting {
             return;
         }
         self.polling = true;
@@ -270,7 +295,20 @@ impl Dashboard {
             cx.notify();
         }
         let revision = self.revision;
-        let task = cx.background_spawn(async { Probe::check() });
+        let mode = self.mode;
+        let owned = self.owned.clone();
+        let task = cx.background_spawn(async move {
+            match mode {
+                Mode::Owned => match owned {
+                    Some(client) => Probe::owned(client),
+                    None => Probe {
+                        result: Err(Issue::OwnedUnavailable),
+                        history: BrowserHistory::default(),
+                    },
+                },
+                _ => Probe::check(),
+            }
+        });
         cx.spawn(async move |weak, cx| {
             let probe = task.await;
             let _ = weak.update(cx, |view, cx| {
@@ -388,10 +426,18 @@ impl Dashboard {
             category: self.category.clone(),
             later: self.later,
         };
-        if let Err(error) = add.validate() {
-            self.status = error;
-            cx.notify();
-            return;
+        match add.validate() {
+            Err(error) => {
+                self.status = error;
+                cx.notify();
+                return;
+            }
+            Ok(url) if self.mode == Mode::Owned && url.scheme() == "magnet" => {
+                self.status = "内置核心开发版暂不支持磁力链接".into();
+                cx.notify();
+                return;
+            }
+            Ok(_) => {}
         }
         if let Some(key) = &add.category
             && !self.list.categories.iter().any(|c| &c.key == key)
@@ -426,6 +472,12 @@ impl Dashboard {
         }
         let saved = if self.mode == Mode::Live {
             prefs.save()
+        } else if self.mode == Mode::Owned {
+            if cfg!(test) {
+                Ok(())
+            } else {
+                prefs.save_owned()
+            }
         } else if cfg!(test) {
             Ok(())
         } else {
@@ -437,7 +489,7 @@ impl Dashboard {
             return;
         }
         self.prefs = prefs;
-        if !was_auto_update && self.prefs.auto_update && self.mode != Mode::Offline {
+        if !was_auto_update && self.auto_update_active() {
             match self.update.clone() {
                 UpdateState::Available(release) => self.start_update_download(release, cx),
                 UpdateState::Idle | UpdateState::UpToDate | UpdateState::Error(_) => {
@@ -448,7 +500,7 @@ impl Dashboard {
         }
         self.close_panel(cx);
         self.status = match self.mode {
-            Mode::Live => "已保存原生端偏好".into(),
+            Mode::Live | Mode::Owned => "已保存原生端偏好".into(),
             Mode::Demo => "已保存本次模拟偏好；自动更新设置已保留".into(),
             Mode::Offline => "已保存本次离线偏好；自动更新设置已保留".into(),
         };
@@ -487,8 +539,16 @@ impl Dashboard {
         .detach();
     }
 
+    fn uses_legacy_update_channel(&self) -> bool {
+        self.mode != Mode::Owned && !cfg!(feature = "standalone")
+    }
+
+    fn preview_updates_supported(&self) -> bool {
+        updater::is_supported() && self.uses_legacy_update_channel()
+    }
+
     fn auto_update_active(&self) -> bool {
-        updater::is_supported() && self.mode != Mode::Offline && self.prefs.auto_update
+        self.preview_updates_supported() && self.mode != Mode::Offline && self.prefs.auto_update
     }
 
     fn maybe_auto_check(&mut self, cx: &mut Context<Self>) {
@@ -505,7 +565,8 @@ impl Dashboard {
     }
 
     fn start_update_check(&mut self, automatic: bool, cx: &mut Context<Self>) {
-        if !updater::is_supported() || self.mode == Mode::Offline || self.update.is_busy() {
+        if !self.preview_updates_supported() || self.mode == Mode::Offline || self.update.is_busy()
+        {
             return;
         }
         self.update = UpdateState::Checking;
@@ -589,7 +650,7 @@ impl Dashboard {
     }
 
     fn update_action(&mut self, cx: &mut Context<Self>) {
-        if !updater::is_supported() || self.mode == Mode::Offline {
+        if !self.preview_updates_supported() || self.mode == Mode::Offline {
             return;
         }
         match self.update.clone() {
@@ -646,12 +707,13 @@ impl Render for Dashboard {
         {
             focus.focus(window, cx);
         }
-        let body =
-            if self.mode == Mode::Offline || (self.mode == Mode::Live && self.endpoint.is_none()) {
-                self.connection(cx)
-            } else {
-                self.home(window, cx)
-            };
+        let body = if self.mode == Mode::Offline
+            || (matches!(self.mode, Mode::Live | Mode::Owned) && self.endpoint.is_none())
+        {
+            self.connection(cx)
+        } else {
+            self.home(window, cx)
+        };
         let panel = panel_open.then(|| self.panel(window, cx));
         let mode = match self.mode {
             Mode::Demo => "模拟模式 · 不连接下载核心",
@@ -659,6 +721,9 @@ impl Render for Dashboard {
             Mode::Live if self.issue.is_some() => self.issue.unwrap().title(),
             Mode::Live if self.endpoint.is_none() => "正在连接本机核心",
             Mode::Live => "已连接本机 MDM",
+            Mode::Owned if self.issue.is_some() => self.issue.unwrap().title(),
+            Mode::Owned if self.endpoint.is_none() => "正在启动浮槎内置核心",
+            Mode::Owned => "浮槎内置核心 · 开发模式",
         };
         let update_button = self.update_footer_button(cx);
         col()

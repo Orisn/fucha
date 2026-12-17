@@ -8,6 +8,9 @@ mod connection;
 mod demo;
 mod ipc;
 mod model;
+mod owned;
+#[cfg(feature = "owned-acceptance")]
+mod owned_acceptance;
 mod settings;
 mod ui;
 mod updater;
@@ -19,12 +22,31 @@ use settings::Preferences;
 use ui::Dashboard;
 
 fn main() {
-    updater::cleanup_after_update();
-    let mode = Mode::parse(&std::env::args().skip(1).collect::<Vec<_>>()).unwrap_or_else(|hint| {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "owned-acceptance")]
+    if let [command, port] = args.as_slice()
+        && command == "--fucha-owned-acceptance"
+    {
+        owned_acceptance::run(port);
+    }
+    let mode = Mode::parse(&args).unwrap_or_else(|hint| {
         eprintln!("{hint}");
         std::process::exit(2);
     });
+    if mode != Mode::Owned && !cfg!(feature = "standalone") {
+        updater::cleanup_after_update();
+    }
     let (prefs, notice) = match mode {
+        Mode::Owned => match Preferences::load_owned() {
+            Ok(prefs) => (prefs, String::new()),
+            Err(error) => (
+                Preferences {
+                    auto_update: false,
+                    ..Default::default()
+                },
+                error,
+            ),
+        },
         Mode::Live => match Preferences::load() {
             Ok(prefs) => (prefs, String::new()),
             Err(error) => (Preferences::default(), error),

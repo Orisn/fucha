@@ -73,6 +73,17 @@ fn confirmation_and_settings(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(matches!(v.page, Page::List)));
 }
 
+#[cfg(feature = "standalone")]
+#[gpui::test]
+fn standalone_keeps_legacy_update_channel_disabled(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Offline);
+    view.read_with(cx, |v, _| {
+        assert!(!v.uses_legacy_update_channel());
+        assert!(!v.auto_update_active());
+    });
+}
+
+#[cfg(not(feature = "standalone"))]
 #[gpui::test]
 fn kit_auto_update_switch_saves_and_cancels_without_network(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx, Mode::Offline);
@@ -174,7 +185,7 @@ fn filters_and_bulk_controls_at_minimum_size(cx: &mut TestAppContext) {
 fn paired(token: &str, list: List) -> Probe {
     let endpoint = serde_json::from_value(serde_json::json!({"port":9999,"token":token})).unwrap();
     Probe {
-        result: Ok((endpoint, list)),
+        result: Ok((Control::External(endpoint), list)),
         history: BrowserHistory {
             edge: EdgeHistory::Seen,
             browsers: vec!["Microsoft Edge".into()],
