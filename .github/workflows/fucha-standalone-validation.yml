@@ -1,34 +1,39 @@
-# Deliberately not under .github/workflows. Review this source before staging exactly once
-# as .github/workflows/fucha-standalone-validation.yml on fucha-standalone-verify only.
-name: Fucha standalone Windows acceptance
+# Deliberately inactive. Reviewing/placing this under .github/workflows is a separate authorized step.
+name: Fucha standalone Windows two-gate acceptance
 on:
   push:
     branches: [fucha-standalone-verify]
 permissions: {}
 concurrency:
-  group: fucha-standalone-verify
+  group: fucha-standalone-two-gate-verify
   cancel-in-progress: false
 jobs:
-  verify:
+  windows:
     if: github.repository == 'Orisn/fucha' && github.ref == 'refs/heads/fucha-standalone-verify'
     runs-on: windows-2025
-    timeout-minutes: 55
+    timeout-minutes: 85
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Prepare pinned toolchain
+      - name: Install reviewed Rust toolchain
         shell: pwsh
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
-      - name: Check the real Core and GUI pair without installed MDM
+      - name: Gate 1 — real Core, isolated HTTP and restart/resume
         if: runner.environment == 'github-hosted'
         shell: pwsh
-        run: ./native-gpui/tools/verify-owned-windows.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-owned-proof')
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        run: ./native-gpui/tools/verify-owned-windows.ps1 -TransferOnly -Output (Join-Path $env:RUNNER_TEMP 'fucha-standalone-proof')
+      - name: Gate 2 — installed A/B update, rollback, shortcut selection and uninstall
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: ./native-gpui/tools/rehearse-standalone-windows.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-standalone-proof')
+      - name: Upload proof texts only (no executable, no Release)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: fucha-standalone-proof-only
-          path: ${{ runner.temp }}/fucha-owned-proof/*.txt
-          if-no-files-found: error
+          name: fucha-standalone-two-gate-proof
+          path: ${{ runner.temp }}/fucha-standalone-proof/*.txt
+          if-no-files-found: ignore
           retention-days: 3

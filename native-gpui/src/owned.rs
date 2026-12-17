@@ -12,7 +12,7 @@ use std::{
     io::{self, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command as Process, Stdio},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -25,6 +25,8 @@ enum Job {
 #[derive(Clone, Copy)]
 enum Launch {
     Owned,
+    #[cfg(feature = "standalone-distribution")]
+    UpdateProbe,
     #[cfg(feature = "owned-acceptance")]
     Fixture(u16),
 }
@@ -33,6 +35,10 @@ impl Launch {
         match self {
             Self::Owned => {
                 process.arg("--fucha-owned-stdio-dev");
+            }
+            #[cfg(feature = "standalone-distribution")]
+            Self::UpdateProbe => {
+                process.arg("--fucha-owned-stdio-update-probe");
             }
             #[cfg(feature = "owned-acceptance")]
             Self::Fixture(port) => {
@@ -45,6 +51,8 @@ impl Launch {
     fn profile(self) -> &'static str {
         match self {
             Self::Owned => "dev",
+            #[cfg(feature = "standalone-distribution")]
+            Self::UpdateProbe => "update-probe",
             #[cfg(feature = "owned-acceptance")]
             Self::Fixture(_) => "fixture",
         }
@@ -52,7 +60,7 @@ impl Launch {
 }
 
 pub struct Owned {
-    work: mpsc::SyncSender<Job>,
+    work: Mutex<mpsc::SyncSender<Job>>,
 }
 
 impl Owned {
@@ -60,17 +68,36 @@ impl Owned {
         Self::background_with(Launch::Owned)
     }
     fn background_with(mode: Launch) -> Arc<Self> {
+        Arc::new(Self {
+            work: Mutex::new(Self::start_worker(mode)),
+        })
+    }
+    fn start_worker(mode: Launch) -> mpsc::SyncSender<Job> {
         let (tx, jobs) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let _ = std::env::current_exe()
                 .map_err(Into::into)
-                .and_then(|launcher| launch_at_mode(&launcher, jobs, mode));
+                .and_then(|launcher| {
+                    #[cfg(feature = "standalone-distribution")]
+                    let build = option_env!("FUCHA_STANDALONE_SOURCE");
+                    #[cfg(not(feature = "standalone-distribution"))]
+                    let build = None;
+                    launch_at_mode(&launcher, jobs, mode, build)
+                });
         });
-        Arc::new(Self { work: tx })
+        tx
+    }
+    #[cfg(feature = "standalone-distribution")]
+    pub fn restart_after_clean_shutdown(&self) {
+        // Only called by the installer after an acknowledged EOF/exit and failed activation.
+        let mut slot = self.work.lock().unwrap_or_else(|error| error.into_inner());
+        *slot = Self::start_worker(Launch::Owned);
     }
     fn exchange(&self, command: wire::Command) -> Result<serde_json::Value, Issue> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.work
+            .lock()
+            .map_err(|_| Issue::OwnedUnavailable)?
             .try_send(Job::Call(command, tx))
             .map_err(|_| Issue::OwnedUnavailable)?;
         match rx.recv_timeout(Duration::from_secs(5)) {
@@ -85,7 +112,11 @@ impl Owned {
         let start = Instant::now();
         let mut job = Job::Stop(tx);
         loop {
-            match self.work.try_send(job) {
+            let send = match self.work.lock() {
+                Ok(work) => work.try_send(job),
+                Err(_) => return false,
+            };
+            match send {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(again))
                     if start.elapsed() < Duration::from_secs(4) =>
@@ -102,6 +133,14 @@ impl Owned {
     pub fn fixture(port: u16) -> Arc<Self> {
         Self::background_with(Launch::Fixture(port))
     }
+    #[cfg(feature = "standalone-distribution")]
+    pub fn validate_sibling_for_update(gui: &Path, expected_build: &str) -> io::Result<()> {
+        let (work, jobs) = mpsc::sync_channel(1);
+        drop(work);
+        launch_at_mode(gui, jobs, Launch::UpdateProbe, Some(expected_build))
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
     pub fn snapshot(&self) -> Result<List, Issue> {
         let reply = self.exchange(wire::Command::Snapshot)?;
         parse_snapshot(&reply.to_string()).map_err(|_| Issue::OwnedUnavailable)
@@ -200,12 +239,13 @@ fn fixed_sibling(launcher: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 fn launch_at(launcher: &Path, jobs: mpsc::Receiver<Job>) -> Result<(), Box<dyn std::error::Error>> {
-    launch_at_mode(launcher, jobs, Launch::Owned)
+    launch_at_mode(launcher, jobs, Launch::Owned, None)
 }
 fn launch_at_mode(
     launcher: &Path,
     jobs: mpsc::Receiver<Job>,
     mode: Launch,
+    build: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bin = fixed_sibling(launcher)?;
     let parent = bin
@@ -283,9 +323,12 @@ fn launch_at_mode(
         Ok(reply)
     };
     let hello = call(wire::Command::Hello)?;
-    if hello.version != wire::VERSION
-        || hello.body != serde_json::json!({"owned":true,"profile":mode.profile()})
-    {
+    let expected = if let Some(build) = build {
+        serde_json::json!({"owned":true,"profile":mode.profile(),"build":build})
+    } else {
+        serde_json::json!({"owned":true,"profile":mode.profile()})
+    };
+    if hello.version != wire::VERSION || hello.body != expected {
         return Err("owned service handshake refused".into());
     }
     let acknowledge = loop {
@@ -358,7 +401,9 @@ exit 0
         fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
         let (work, jobs) = mpsc::sync_channel(1);
         let task = std::thread::spawn(move || launch_at(&launcher, jobs).is_ok());
-        let owned = Owned { work };
+        let owned = Owned {
+            work: Mutex::new(work),
+        };
         assert!(owned.snapshot().unwrap().downloads.is_empty());
         assert!(owned.shutdown());
         drop(owned);

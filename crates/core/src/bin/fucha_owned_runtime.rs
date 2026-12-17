@@ -28,6 +28,8 @@ use wire::{Command, Reply};
 enum Scope {
     #[cfg(not(feature = "owned-fixture"))]
     Owned,
+    #[cfg(all(feature = "owned-distribution", not(feature = "owned-fixture")))]
+    UpdateProbe,
     #[cfg(feature = "owned-fixture")]
     Fixture(u16),
 }
@@ -37,6 +39,8 @@ impl Scope {
         match args.as_slice() {
             #[cfg(not(feature = "owned-fixture"))]
             [cmd] if cmd == "--fucha-owned-stdio-dev" => Ok(Self::Owned),
+            #[cfg(all(feature = "owned-distribution", not(feature = "owned-fixture")))]
+            [cmd] if cmd == "--fucha-owned-stdio-update-probe" => Ok(Self::UpdateProbe),
             #[cfg(feature = "owned-fixture")]
             [cmd, port] if cmd == "--fucha-owned-stdio-fixture" => port
                 .parse::<u16>()
@@ -51,6 +55,8 @@ impl Scope {
         match self {
             #[cfg(not(feature = "owned-fixture"))]
             Self::Owned => "dev",
+            #[cfg(all(feature = "owned-distribution", not(feature = "owned-fixture")))]
+            Self::UpdateProbe => "update-probe",
             #[cfg(feature = "owned-fixture")]
             Self::Fixture(_) => "fixture",
         }
@@ -59,6 +65,8 @@ impl Scope {
         match self {
             #[cfg(not(feature = "owned-fixture"))]
             Self::Owned => true,
+            #[cfg(all(feature = "owned-distribution", not(feature = "owned-fixture")))]
+            Self::UpdateProbe => false,
             #[cfg(feature = "owned-fixture")]
             Self::Fixture(port) => Url::parse(&format!(
                 "http://127.0.0.1:{port}/fucha-managed-fixture.bin"
@@ -164,6 +172,8 @@ fn start(core: &mut Core, scope: Scope, id: u64) -> bool {
             let parts = core.request_parts(&item.url, None, &Default::default(), true);
             core.start_file(id, parts, None)
         }
+        #[cfg(all(feature = "owned-distribution", not(feature = "owned-fixture")))]
+        Scope::UpdateProbe => false,
         #[cfg(feature = "owned-fixture")]
         Scope::Fixture(port) => core.start_file_for_fixture(
             id,
@@ -306,7 +316,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("matching owned hello required".into());
     }
     mdm_core::secrets::install_disabled()?;
-    let profile = Profile::open(scope.key())?;
+    let probe = scope.key() == "update-probe";
+    let profile = if probe {
+        Profile::open_for_probe()?
+    } else {
+        Profile::open(scope.key())?
+    };
     mdm_ipc::set_data_dir(profile.data.clone());
     if mdm_ipc::data_dir().as_ref() != Some(&profile.data) {
         return Err("owned profile refused".into());
@@ -316,6 +331,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let mut core = make_core(rt.handle().clone(), profile.downloads.clone());
     profile.restore(&mut core)?;
+    let mut out = io::stdout().lock();
+    #[cfg(feature = "owned-distribution")]
+    let hello = {
+        let source =
+            option_env!("FUCHA_STANDALONE_SOURCE").ok_or("missing paired build identity")?;
+        if source.len() != 40
+            || !source
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err("invalid paired build identity".into());
+        }
+        json!({"owned":true,"profile":scope.key(),"build":source})
+    };
+    #[cfg(not(feature = "owned-distribution"))]
+    let hello = json!({"owned":true,"profile":scope.key()});
+    wire::write(&mut out, &unit(hello), wire::REPLY_LIMIT)?;
+    if probe {
+        // Important: return without ticking queues, starting sockets or saving the profile.
+        return Ok(());
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -325,12 +361,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    let mut out = io::stdout().lock();
-    wire::write(
-        &mut out,
-        &unit(json!({"owned":true,"profile":scope.key()})),
-        wire::REPLY_LIMIT,
-    )?;
     let result: Result<(), Box<dyn std::error::Error>> = loop {
         match rx.recv_timeout(Duration::from_millis(150)) {
             Ok(req) if req.version != wire::VERSION => break Err("wire version differs".into()),

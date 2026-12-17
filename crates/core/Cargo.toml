@@ -51,6 +51,7 @@ workspace = true
 
 [features]
 owned-runtime = []
+owned-distribution = ["owned-runtime"]
 owned-fixture = ["owned-runtime", "mdm-engine/loopback-fixture"]
 
 [[bin]]

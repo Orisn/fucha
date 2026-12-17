@@ -70,16 +70,16 @@ impl Dashboard {
     fn update_summary(&self) -> String {
         match &self.update {
             UpdateState::Idle => {
-                format!("当前版本 v{}，尚未检查更新。", updater::CURRENT_VERSION)
+                format!("当前版本 v{}，尚未检查更新。", updater::displayed_version())
             }
             UpdateState::Checking => "正在检查 GitHub Releases…".into(),
             UpdateState::UpToDate => {
-                format!("当前版本 v{}，已是最新版本。", updater::CURRENT_VERSION)
+                format!("当前版本 v{}，已是最新版本。", updater::displayed_version())
             }
             UpdateState::Available(release) => format!(
                 "发现新版本 v{}（当前 v{}）。",
                 release.version,
-                updater::CURRENT_VERSION
+                updater::displayed_version()
             ),
             UpdateState::Downloading(release) => {
                 format!("正在下载并校验 v{}…", release.version)
@@ -183,7 +183,7 @@ impl Dashboard {
                         Switch::new("update-auto")
                             .label("自动更新")
                             .checked(self.draft_auto_update)
-                            .disabled(self.submitting || self.mode == Mode::Owned || cfg!(feature = "standalone"))
+                            .disabled(self.submitting || (cfg!(feature = "standalone") && !self.uses_owned_update_channel()))
                             .on_change(cx.listener(|view, enabled, _, cx| {
                                 view.draft_auto_update = *enabled;
                                 cx.notify();
@@ -192,7 +192,7 @@ impl Dashboard {
                     .child(hint(
                         if self.mode == Mode::Owned || cfg!(feature = "standalone") {
                             "独立版开发构建不使用旧版预览更新通道。"
-                        } else if !self.preview_updates_supported() {
+                        } else if !self.updates_supported() {
                             "自动更新目前仅支持 Windows x64 预览版。"
                         } else if self.mode == Mode::Offline {
                             "离线模式不会访问网络；自动更新会在模拟或连接模式中生效。"
@@ -213,7 +213,7 @@ impl Dashboard {
                                     .label(self.update_action_label())
                                     .small()
                                     .disabled(
-                                        !self.preview_updates_supported()
+                                        !self.updates_supported()
                                             || self.update.is_busy()
                                             || self.mode == Mode::Offline,
                                     )

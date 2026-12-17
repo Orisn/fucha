@@ -69,6 +69,7 @@ pub struct Dashboard {
     submitting: bool,
     revision: u64,
     update: UpdateState,
+    applying_update: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn row() -> Div {
@@ -195,13 +196,15 @@ impl Dashboard {
             submitting: false,
             revision: 0,
             update: UpdateState::Idle,
+            applying_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         if let Some(owned) = view.owned.clone() {
             // GPUI's app-quit callback only has 200 ms. Delay the native close until the
             // bounded companion shutdown has finished instead of killing a file flush.
             let waiting = std::cell::Cell::new(false);
+            let updating = view.applying_update.clone();
             window.on_window_should_close(cx, move |window, cx| {
-                if waiting.replace(true) {
+                if updating.load(std::sync::atomic::Ordering::Acquire) || waiting.replace(true) {
                     return false;
                 }
                 let handle = window.window_handle();
@@ -241,7 +244,7 @@ impl Dashboard {
             }
         })
         .detach();
-        if view.preview_updates_supported() && !cfg!(test) {
+        if view.updates_supported() && !cfg!(test) {
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 if weak
@@ -300,7 +303,20 @@ impl Dashboard {
         let task = cx.background_spawn(async move {
             match mode {
                 Mode::Owned => match owned {
-                    Some(client) => Probe::owned(client),
+                    Some(client) => {
+                        let probe = Probe::owned(client);
+                        #[cfg(feature = "standalone-distribution")]
+                        if probe.result.is_ok()
+                            && crate::standalone_distribution::confirm_ordinary_core_start()
+                                .is_err()
+                        {
+                            return Probe {
+                                result: Err(Issue::OwnedUnavailable),
+                                history: BrowserHistory::default(),
+                            };
+                        }
+                        probe
+                    }
                     None => Probe {
                         result: Err(Issue::OwnedUnavailable),
                         history: BrowserHistory::default(),
@@ -472,7 +488,7 @@ impl Dashboard {
         }
         let saved = if self.mode == Mode::Live {
             prefs.save()
-        } else if self.mode == Mode::Owned {
+        } else if self.mode == Mode::Owned || cfg!(feature = "standalone-distribution") {
             if cfg!(test) {
                 Ok(())
             } else {
@@ -543,12 +559,20 @@ impl Dashboard {
         self.mode != Mode::Owned && !cfg!(feature = "standalone")
     }
 
-    fn preview_updates_supported(&self) -> bool {
-        updater::is_supported() && self.uses_legacy_update_channel()
+    fn updates_supported(&self) -> bool {
+        updater::is_supported()
+            && (self.uses_legacy_update_channel() || self.uses_owned_update_channel())
+    }
+
+    fn uses_owned_update_channel(&self) -> bool {
+        self.mode == Mode::Owned && cfg!(feature = "standalone-distribution")
     }
 
     fn auto_update_active(&self) -> bool {
-        self.preview_updates_supported() && self.mode != Mode::Offline && self.prefs.auto_update
+        !cfg!(feature = "standalone-rehearsal")
+            && self.updates_supported()
+            && self.mode != Mode::Offline
+            && self.prefs.auto_update
     }
 
     fn maybe_auto_check(&mut self, cx: &mut Context<Self>) {
@@ -564,13 +588,60 @@ impl Dashboard {
         self.start_update_check(true, cx);
     }
 
+    #[cfg(feature = "standalone-rehearsal")]
+    pub(super) fn begin_update_rehearsal(&mut self, cx: &mut Context<Self>) {
+        use crate::update_rehearsal as lab;
+        cx.spawn(async move |weak, cx| {
+            let mut ready = false;
+            // Do not stage an update until the installed A GUI is using its real owned Core.
+            for _ in 0..100 {
+                match weak.update(cx, |view, _| {
+                    view.endpoint.is_some() && view.issue.is_none()
+                }) {
+                    Ok(true) => {
+                        ready = true;
+                        break;
+                    }
+                    Ok(false) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await
+                    }
+                    Err(_) => return,
+                }
+            }
+            if !ready {
+                let _ = lab::record(lab::Marker::TimedOut);
+                return;
+            }
+            let stage = cx.background_executor().spawn(async { lab::stage() }).await;
+            let _ = weak.update(cx, |view, cx| match stage {
+                Ok((path, release)) => {
+                    if lab::record(lab::Marker::StageReady).is_err() {
+                        return;
+                    }
+                    view.update = UpdateState::Staged(release.clone(), path.clone());
+                    view.apply_staged_update(release, path, cx);
+                }
+                Err(error) => {
+                    view.update = UpdateState::Error(error);
+                    let _ = lab::record(lab::Marker::StageRejected);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn start_update_check(&mut self, automatic: bool, cx: &mut Context<Self>) {
-        if !self.preview_updates_supported() || self.mode == Mode::Offline || self.update.is_busy()
-        {
+        if !self.updates_supported() || self.mode == Mode::Offline || self.update.is_busy() {
             return;
         }
         self.update = UpdateState::Checking;
         cx.notify();
+        #[cfg(feature = "standalone-distribution")]
+        let task = cx.background_spawn(async { updater::check_standalone() });
+        #[cfg(not(feature = "standalone-distribution"))]
         let task = cx.background_spawn(async { updater::check_latest() });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -603,6 +674,9 @@ impl Dashboard {
         self.update = UpdateState::Downloading(release.clone());
         cx.notify();
         let task_release = release.clone();
+        #[cfg(feature = "standalone-distribution")]
+        let task = cx.background_spawn(async move { updater::stage_standalone(&task_release) });
+        #[cfg(not(feature = "standalone-distribution"))]
         let task = cx.background_spawn(async move { updater::download_and_stage(&task_release) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -626,23 +700,52 @@ impl Dashboard {
         if self.update.is_busy() {
             return;
         }
+        #[cfg(feature = "standalone-distribution")]
+        let Some(owned) = self.owned.clone() else {
+            return;
+        };
         self.update = UpdateState::Applying(release.clone());
+        self.applying_update
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.submitting = true;
         cx.notify();
-        let args = std::env::args().skip(1).collect::<Vec<_>>();
+        #[cfg(feature = "standalone-distribution")]
         let task = cx.background_spawn(async move {
-            updater::apply_staged_and_restart(&staged, &release, &args)
+            crate::standalone_distribution::activate(&staged, &release, &owned)
         });
+        #[cfg(not(feature = "standalone-distribution"))]
+        let task = {
+            let args = std::env::args().skip(1).collect::<Vec<_>>();
+            cx.background_spawn(async move {
+                updater::apply_staged_and_restart(&staged, &release, &args)
+            })
+        };
         cx.spawn(async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update(cx, |view, cx| match result {
-                Ok(()) => {
-                    view.status = "已启动新版本".into();
-                    cx.notify();
-                    cx.quit();
+            let _ = weak.update(cx, |view, cx| {
+                view.applying_update
+                    .store(false, std::sync::atomic::Ordering::Release);
+                view.submitting = false;
+                #[cfg(feature = "standalone-rehearsal")]
+                if crate::update_rehearsal::active() {
+                    use crate::update_rehearsal::{Marker, record};
+                    let _ = record(if result.is_ok() {
+                        Marker::RestartRequested
+                    } else {
+                        Marker::ActivationRejected
+                    });
                 }
-                Err(error) => {
-                    view.update = UpdateState::Error(error);
-                    cx.notify();
+                match result {
+                    Ok(()) => {
+                        view.status = "新版已验证，正在重启".into();
+                        cx.notify();
+                        cx.quit();
+                    }
+                    Err(error) => {
+                        view.update = UpdateState::Error(error);
+                        view.refresh(cx);
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -650,7 +753,7 @@ impl Dashboard {
     }
 
     fn update_action(&mut self, cx: &mut Context<Self>) {
-        if !self.preview_updates_supported() || self.mode == Mode::Offline {
+        if !self.updates_supported() || self.mode == Mode::Offline {
             return;
         }
         match self.update.clone() {

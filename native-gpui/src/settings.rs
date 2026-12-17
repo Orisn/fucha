@@ -67,10 +67,13 @@ impl Preferences {
         prefs.save()
     }
     pub fn load_owned() -> Result<Self, String> {
+        let prefs = read_preferences(true)?;
         Ok(Self {
             directory: String::new(),
-            auto_update: false,
-            ..read_preferences(true)?
+            auto_update: cfg!(feature = "standalone-distribution")
+                && !cfg!(feature = "standalone-rehearsal")
+                && prefs.auto_update,
+            ..prefs
         })
     }
     pub fn save_owned(&self) -> Result<(), String> {

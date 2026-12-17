@@ -9,9 +9,11 @@ rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
 
-# In developer and acceptance builds only. Published GPUI preview uses the old channel.
+# Independent distribution, developer and acceptance builds. GPUI preview still uses its old channel.
 [features]
 standalone = []
+standalone-distribution = ["standalone"]
+standalone-rehearsal = ["standalone-distribution"]
 owned-acceptance = ["standalone"]
 
 [dependencies]

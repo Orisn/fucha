@@ -39,6 +39,11 @@ fn own_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
+    existing_dir(parent, name)
+}
+
+fn existing_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = parent.join(name);
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_dir() || is_link(&meta) || path.canonicalize()? != path {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -95,6 +100,29 @@ impl Profile {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Self::in_base(&base.canonicalize()?, scope)
+    }
+    pub fn open_for_probe() -> io::Result<Self> {
+        let base = dirs::data_local_dir()
+            .ok_or(io::ErrorKind::NotFound)?
+            .canonicalize()?;
+        let app = existing_dir(&base, "Fucha")?;
+        let root = existing_dir(&app, OWNED_DIR)?;
+        let data = existing_dir(&root, "data")?;
+        let downloads = existing_dir(&root, "downloads")?;
+        let lock_path = data.join("instance.lock");
+        if regular_or_missing(&lock_path)?.is_none() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(Self {
+            data,
+            downloads,
+            _lock: lock,
+        })
     }
     fn in_base(base: &Path, scope: &str) -> io::Result<Self> {
         let app = own_dir(base, "Fucha")?;

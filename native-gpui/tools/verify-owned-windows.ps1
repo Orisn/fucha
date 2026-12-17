@@ -1,5 +1,5 @@
 # Nonpublishing gate. Request normal GitHub-hosted windows-2025; do not run on a user PC.
-param([Parameter(Mandatory)][string]$Output)
+param([Parameter(Mandatory)][string]$Output, [switch]$TransferOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
@@ -41,27 +41,47 @@ try {
     Run-Cargo build --locked --release --target $target --target-dir $build --manifest-path $gui --features owned-acceptance
     Copy-Executable 'fucha-gpui' $suite.FullName
 
-    $runtime = Join-Path $suite.FullName 'fucha-owned-runtime.exe'
+    $exe = Get-Item -LiteralPath (Join-Path $suite.FullName 'fucha-owned-runtime.exe')
+    if ($exe -isnot [IO.FileInfo] -or ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($suite.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $exe.Directory.FullName -ine $suite.FullName) {
+        throw 'The firewall rule must refer to exactly the fresh ordinary fixture executable.'
+    }
+    $runtime = $exe.FullName
     # Defence in depth independent of the compile-time HTTP boundary: block all IPv4 except the
     # one permitted loopback address and all IPv6, only for this acceptance-only executable.
     # No global firewall changes. Do not start the process if effective policy cannot be proven.
     $name = 'FuchaOwnedProof-' + [guid]::NewGuid().ToString('N')
-    $addresses = @('0.0.0.0-127.0.0.0', '127.0.0.2-255.255.255.255', '::/0')
+    $scopeScript = Join-Path $PSScriptRoot 'owned-firewall-scope.py'
+    & python -B $scopeScript --self-test
+    if ($LASTEXITCODE -ne 0) { throw 'Firewall prefix helper self-test failed.' }
+    $prefixes = & python -B $scopeScript --prefixes
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot construct the required firewall prefixes.' }
+    $addresses = @($prefixes | ConvertFrom-Json)
+    if ($addresses.Count -ne 34) { throw 'Unexpected firewall prefix set.' }
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
-    if ($profiles.Count -ne 3 -or @($profiles | Where-Object { $_.Enabled -ne 'True' }).Count -ne 0) {
+    if ($profiles.Count -ne 3 -or @($profiles | Where-Object { $_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False' }).Count -ne 0) {
         throw 'All effective firewall profiles must be enabled for the independent egress boundary.'
     }
     try {
-        New-NetFirewallRule -Name $name -DisplayName $name -Direction Outbound -Enabled True -Action Block -Profile Any -Program $runtime -RemoteAddress $addresses | Out-Null
-        $active = Get-NetFirewallRule -Name $name -PolicyStore ActiveStore
-        $app = $active | Get-NetFirewallApplicationFilter
-        $filter = $active | Get-NetFirewallAddressFilter
-        if ($active.Direction -ne 'Outbound' -or $active.Action -ne 'Block' -or $active.Enabled -ne 'True' -or $app.Program -ine $runtime) {
+        New-NetFirewallRule -Name $name -DisplayName $name -Direction Outbound -Enabled True -Action Block -Profile Any -Protocol Any -Program $runtime -RemoteAddress $addresses | Out-Null
+        $active = @(Get-NetFirewallRule -Name $name -PolicyStore ActiveStore)
+        if ($active.Count -ne 1) { throw 'Expected one exact effective Windows Firewall rule.' }
+        $app = @($active[0] | Get-NetFirewallApplicationFilter)
+        $filter = @($active[0] | Get-NetFirewallAddressFilter)
+        $ports = @($active[0] | Get-NetFirewallPortFilter)
+        $interfaces = @($active[0] | Get-NetFirewallInterfaceFilter)
+        $local = if ($filter.Count -eq 1) { @($filter[0].LocalAddress) } else { @() }
+        if ($app.Count -ne 1 -or $filter.Count -ne 1 -or $ports.Count -ne 1 -or $interfaces.Count -ne 1 -or
+            $active[0].Direction -ne 'Outbound' -or $active[0].Action -ne 'Block' -or
+            $active[0].Enabled -ne 'True' -or $active[0].Profile -ne 'Any' -or
+            $active[0].PrimaryStatus -ne 'OK' -or $app[0].Program -ine $runtime -or
+            $ports[0].Protocol -notin @('Any', 256) -or
+            $interfaces[0].InterfaceAlias -ne 'Any' -or @($local).Count -ne 1 -or @($local)[0] -ne 'Any') {
             throw 'Effective acceptance-only firewall rule differs from the planned boundary.'
         }
-        if (@(Compare-Object -ReferenceObject $addresses -DifferenceObject @($filter.RemoteAddress)).Count -ne 0) {
-            throw ('Effective network ranges did not exactly match the reviewed set: ' + ($filter.RemoteAddress -join ', '))
-        }
+        $addressesJson = ConvertTo-Json -InputObject @($filter[0].RemoteAddress) -Compress
+        $addressesJson | & python -B $scopeScript --verify-readback
+        if ($LASTEXITCODE -ne 0) { throw 'Effective deny set does not establish the owned loopback boundary.' }
         & python -B ./native-gpui/tools/owned-range-acceptance.py --isolated-runner (Join-Path $suite.FullName 'fucha-gpui.exe')
         if ($LASTEXITCODE -ne 0) { throw 'The isolated Windows HTTP acceptance did not pass.' }
         Copy-Item -LiteralPath (Join-Path $fixture 'acceptance-ok.txt') -Destination $proof.FullName
@@ -73,6 +93,12 @@ try {
     }
     if (Get-Process -Name 'fucha-owned-runtime' -ErrorAction SilentlyContinue) {
         throw 'The fixture left its owned child process behind.'
+    }
+
+    if ($TransferOnly) {
+        # The sequential installer/update gate next must get a fresh ordinary Fucha profile.
+        # The transfer fixture above used only its separate fixture profile.
+        return
     }
 
     # Compile and record a separate ordinary bundle. This is not the guarded test executable,
