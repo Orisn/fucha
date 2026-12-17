@@ -26,7 +26,7 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 - 单项暂停、继续或重试，队列启停；全部暂停、全部继续、清理已完成。**批量操作作用于全部任务，不限当前筛选**。移除记录和删除磁盘文件分开，均需确认。运行中的任务需先暂停。
 - 浅色/深色偏好，保存目录预填；真实模式有系统目录选择器、文件定位和本机浏览器扩展接管记录。偏好仅保存到系统配置目录下的 `fucha-gpui/preferences.json`，不会改写核心设置。
 - 断线保留旧列表、禁用写入并定时重连。核心连接身份改变时取消待确认操作；写请求不自动重试。
-- **自动更新（Windows x64 预览）**：默认模拟模式（含双击启动）与 `--live` 模式默认在启动约 3 秒后检查一次 GitHub Releases，并在运行期间每 24 小时检查一次；可在设置中改为“仅手动”或点击“检查更新”。“自动更新/仅手动”会持久化到 `fucha-gpui/preferences.json`。发现新版本后自动下载并校验发布摘要（或 `SHA256SUMS.txt`），解包后检查 PE 是否为 Windows AMD64 GUI 程序，再暂存到 `%LOCALAPPDATA%\fucha-gpui\updates`。GitHub API 受限时会回退到 `releases.atom`，继续用 `SHA256SUMS.txt` 校验更新包。不会擅自重启：点击“重启并更新”后替换当前目录中的发布文件并启动新版本；新进程若启动后立即退出会自动回滚，旧文件以 `.fucha-old` 暂存并在启动后清理。`--offline` 模式不会访问网络。
+- **自动更新（Windows x64 预览）**：默认模拟模式（含双击启动）与 `--live` 模式默认在启动约 3 秒后检查一次 GitHub Releases，并在运行期间每 24 小时检查一次；可在设置中关闭“自动更新”开关或点击“检查更新”。“自动更新”开关会持久化到 `fucha-gpui/preferences.json`。发现新版本后自动下载并校验发布摘要（或 `SHA256SUMS.txt`），解包后检查 PE 是否为 Windows AMD64 GUI 程序，再暂存到 `%LOCALAPPDATA%\fucha-gpui\updates`。GitHub API 受限时会回退到 `releases.atom`，继续用 `SHA256SUMS.txt` 校验更新包。不会擅自重启：点击“重启并更新”后替换当前目录中的发布文件并启动新版本；新进程若启动后立即退出会自动回滚，旧文件以 `.fucha-old` 暂存并在启动后清理。`--offline` 模式不会访问网络。
 
 ## 接入边界
 
@@ -58,3 +58,20 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 浮槎保留 Windows 的原生标题栏、系统按钮、拖动、缩放和系统菜单。Windows 11 支持时，活动窗口的标题栏和应用颜色相呼应；高对比度、非活动窗口、系统与应用主题不同或不支持颜色设置时，继续使用系统配色。标题栏本身没有改写，也未把最小窗口宽度改成窄分屏尺寸。
 
 列表把暂停、继续和重试留在每行，定位文件、移除记录和删除文件收在「更多操作」。按 Tab 可到达菜单按钮，Enter 打开，方向键选中；移除和删除仍需确认。添加面板可用键盘选择分类。
+
+### GPUI Kit 组件规范（0.1.2 预览）
+
+保留固定的 GPUI 0.3.0、GPUI Component 1.0.0 和 Kit Assets 1.0.0。直接使用已在锁文件中的 GPUI Base 1.0.0，不引入新版本或新的渲染后端。
+
+- 设置里的「减少动态效果」用 GPUI Kit 开关，带中文标签、键盘焦点；Tab 聚焦，空格切换，点「保存」才应用。
+- 下载行使用 GPUI Base 的进度角色、轨道和填充，轨道跟随主题。总量未知不向辅助技术假报 0%，原有字节数与百分比保留。不在每一次下载快照上播放进度过渡。
+- 「自动更新」也用标准开关，保留原来的默认值、保存与取消逻辑；新版、已就绪、失败用不同的状态提示，重启安装仍需要确认。
+- 船标、虚拟列表、菜单、原生窗口标题栏及下载核心不变。
+
+参考：[GPUI Kit 1.0 文档](https://gpui-kit.com/docs/) · [Switch](https://github.com/longbridge/gpui-kit/blob/v1.0.0/crates/component/src/switch.rs) · [Base Progress](https://github.com/longbridge/gpui-kit/blob/v1.0.0/crates/base/src/progress.rs)。
+
+### Windows 安装版与便携版
+
+预览发布同时提供当前用户安装程序（`-setup.exe`）和便携 ZIP。安装版默认位于 `%LOCALAPPDATA%\Programs\Fucha GPUI Preview`，有独立的开始菜单快捷方式和卸载入口，不需要管理员权限。不安装、改动或卸载旧 MDM 与浏览器扩展；卸载也不清理浮槎的用户偏好或下载文件。
+
+两个附件来自同一份已校验的文件树。安装版和便携版都沿用原来的 GitHub Releases ZIP 更新协议：校验后暂存，须点「重启并更新」才替换。Windows「已安装的应用」里显示的是最近运行安装程序时的版本，应用内显示实际版本。未来新增的便携文件不一定会被旧卸载程序跟踪。两种发布文件都未签名，发布页的 `SHA256SUMS.txt` 可核对文件完整性。

@@ -1,5 +1,6 @@
 use super::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::{alert::Alert, switch::Switch};
 
 fn panel(
     title: &'static str,
@@ -145,6 +146,23 @@ impl Dashboard {
                 }),
         )
     }
+    fn update_notice(&self) -> Div {
+        let summary = self.update_summary();
+        let status = div().debug_selector(|| "update-status".into());
+        match &self.update {
+            UpdateState::Error(_) => {
+                status.child(Alert::error("update-alert", summary).title("更新遇到问题"))
+            }
+            UpdateState::Staged(..) => {
+                status.child(Alert::success("update-alert", summary).title("更新包已就绪"))
+            }
+            UpdateState::Available(_) => {
+                status.child(Alert::info("update-alert", summary).title("发现新版"))
+            }
+            _ => status.child(summary),
+        }
+    }
+
     pub(super) fn settings_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let dark = cx.theme().is_dark();
         let fields = col()
@@ -158,26 +176,16 @@ impl Dashboard {
                 "版本与更新",
                 col()
                     .gap_2()
-                    .child(row().gap_2().children(
-                        [(true, "自动更新"), (false, "仅手动")]
-                            .into_iter()
-                            .map(|(enabled, label)| {
-                                Button::new(if enabled {
-                                    "update-auto-on"
-                                } else {
-                                    "update-auto-off"
-                                })
-                                .label(label)
-                                .small()
-                                .toggled(self.draft_auto_update == enabled)
-                                .debug_selector(move || format!("update-auto-{enabled}"))
-                                .when(self.draft_auto_update == enabled, |el| el.primary())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.draft_auto_update = enabled;
-                                    cx.notify();
-                                }))
-                            }),
-                    ))
+                    .child(
+                        Switch::new("update-auto")
+                            .label("自动更新")
+                            .checked(self.draft_auto_update)
+                            .disabled(self.submitting)
+                            .on_change(cx.listener(|view, enabled, _, cx| {
+                                view.draft_auto_update = *enabled;
+                                cx.notify();
+                            })),
+                    )
                     .child(hint(
                         if !updater::is_supported() {
                             "自动更新目前仅支持 Windows x64 预览版。"
@@ -190,11 +198,7 @@ impl Dashboard {
                         },
                         cx,
                     ))
-                    .child(
-                        div()
-                            .debug_selector(|| "update-status".into())
-                            .child(self.update_summary()),
-                    )
+                    .child(self.update_notice())
                     .child(
                         row()
                             .gap_2()
@@ -250,22 +254,14 @@ impl Dashboard {
                 col()
                     .gap_2()
                     .child(
-                        row().gap_2().children(
-                            [(false, "柔和过渡"), (true, "减少动态效果")]
-                                .into_iter()
-                                .map(|(reduce, label)| {
-                                    Button::new(label)
-                                        .label(label)
-                                        .small()
-                                        .toggled(self.draft_reduce_motion == reduce)
-                                        .debug_selector(move || format!("motion-{reduce}"))
-                                        .when(self.draft_reduce_motion == reduce, |el| el.primary())
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.draft_reduce_motion = reduce;
-                                            cx.notify();
-                                        }))
-                                }),
-                        ),
+                        Switch::new("motion-toggle")
+                            .label("减少动态效果")
+                            .checked(self.draft_reduce_motion)
+                            .disabled(self.submitting)
+                            .on_change(cx.listener(|view, checked, _, cx| {
+                                view.draft_reduce_motion = *checked;
+                                cx.notify();
+                            })),
                     )
                     .child(hint("减少动态效果时，面板即时打开和关闭。", cx)),
             ))

@@ -54,11 +54,17 @@ jobs:
       - name: Build, package and smoke-test the exact Windows ZIP
         shell: pwsh
         run: ./native-gpui/tools/package-windows.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-dist') -Version '${{ steps.version.outputs.version }}'
+      - name: Build and verify the per-user Windows installer
+        shell: pwsh
+        env:
+          FUCHA_PREVIEW_VERSION: ${{ steps.version.outputs.version }}
+        run: ./native-gpui/tools/package-windows-setup.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-dist') -Version $env:FUCHA_PREVIEW_VERSION
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fucha-gpui-preview-windows-x64
           path: |
             ${{ runner.temp }}/fucha-dist/Fucha-GPUI-Preview-${{ steps.version.outputs.version }}-windows-x64.zip
+            ${{ runner.temp }}/fucha-dist/Fucha-GPUI-Preview-${{ steps.version.outputs.version }}-windows-x64-setup.exe
             ${{ runner.temp }}/fucha-dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
@@ -86,25 +92,29 @@ jobs:
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
           tag="gpui-preview-${VERSION}"
           asset="Fucha-GPUI-Preview-${VERSION}-windows-x64.zip"
-          test -f "$asset"
-          expected_sha=$(cut -d ' ' -f 1 SHA256SUMS.txt)
-          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]
-          printf '%s  %s\n' "$expected_sha" "$asset" | sha256sum --strict --check -
+          setup="Fucha-GPUI-Preview-${VERSION}-windows-x64-setup.exe"
+          test -f "$asset" && test -f "$setup"
+          expected_sha=$(awk -v name="$asset" '{sub(/\r$/, "", $2); if ($2 == name) print $1}' SHA256SUMS.txt)
+          expected_setup_sha=$(awk -v name="$setup" '{sub(/\r$/, "", $2); if ($2 == name) print $1}' SHA256SUMS.txt)
+          [[ "$expected_sha" =~ ^[0-9a-f]{64}$ && "$expected_setup_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n%s  %s\n' "$expected_sha" "$asset" "$expected_setup_sha" "$setup" | sha256sum --strict --check -
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "This preview release already exists; not replacing it." >&2
             exit 1
           fi
           cat > notes.md <<'RELEASE_NOTES'
-          **浮槎 GPUI 原生前端的 Windows x64 便携预览。** 下载 ZIP，解压后双击 `fucha-gpui.exe`，默认用模拟数据，可体验添加下载、搜索、筛选、暂停和队列。
+          **浮槎 GPUI 原生前端的 Windows x64 预览。** 推荐下载 `-setup.exe` 安装到当前用户目录；不需要管理员权限，也提供原来的便携 ZIP。开始菜单中的 **Fucha GPUI Preview** 默认用模拟数据启动。
 
-          模拟与连接本机 MDM 的模式默认自动检查并下载新预览，经你确认后重启安装；离线模式不访问网络。要连接真实下载，请另行启动 MDM、开启 Automation API，再双击 `Connect-to-MDM.cmd`。Edge 仍由 MDM 原有扩展接管。本包不包含下载引擎、扩展或旧版安装器，不会替换正式版。
+          设置开关和下载进度已采用 GPUI Kit，并加入新版、已就绪和失败的更新提示。安装版和便携版使用相同的程序文件；自动更新继续下载并校验 ZIP，经你确认后才重启替换。离线模式不访问网络。不包含真实下载核心或浏览器扩展；要连接真实下载，仍需另行启动 MDM 并开启 Automation API，可使用安装目录内的 `Connect-to-MDM.cmd`。
 
-          Windows 构建、自动化测试、解压后启动模拟和离线窗口均已通过。真实 MDM/Edge 未做验收。预览未签名，可用 `SHA256SUMS.txt` 核对 ZIP。
+          Windows 构建、自动化测试、从 ZIP 启动模拟与离线模式，以及安装版的当前用户安装、启动、卸载和文件校验均已通过。真实 MDM/Edge 与跨版本自动重启未做验收。安装包和预览程序未签名，可用 `SHA256SUMS.txt` 核对两个附件。
           RELEASE_NOTES
-          gh release create "$tag" "$asset" SHA256SUMS.txt \
+          gh release create "$tag" "$asset" "$setup" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "浮槎 GPUI ${VERSION} · Windows x64 预览" \
             --prerelease --latest=false --notes-file notes.md
           actual_sha=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name == \"$asset\") | .digest")
           test "$actual_sha" = "sha256:$expected_sha"
+          actual_setup_sha=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name == \"$setup\") | .digest")
+          test "$actual_setup_sha" = "sha256:$expected_setup_sha"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,assets

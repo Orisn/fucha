@@ -1787,10 +1787,11 @@ dependencies = [
 
 [[package]]
 name = "fucha-gpui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dirs 7.0.0",
  "gpui",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
