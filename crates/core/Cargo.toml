@@ -48,3 +48,12 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+owned-runtime = []
+owned-distribution = ["owned-runtime"]
+
+[[bin]]
+name = "fucha-owned-runtime"
+path = "src/bin/fucha_owned_runtime.rs"
+required-features = ["owned-runtime"]

@@ -6,31 +6,43 @@
 //! deliberately two-step: downloads are staged first, then an explicit user
 //! action swaps the files and starts the new copy.
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 use roxmltree::Document;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(not(feature = "standalone-distribution"))]
+use std::process::Command;
 use std::{
     fmt::Write as FmtWrite,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 use zip::ZipArchive;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub fn displayed_version() -> &'static str {
+    #[cfg(feature = "standalone-distribution")]
+    if let Some(version) = option_env!("FUCHA_STANDALONE_VERSION") {
+        return version;
+    }
+    CURRENT_VERSION
+}
 const RELEASES_URL: &str = "https://api.github.com/repos/Orisn/fucha/releases?per_page=100";
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 const RELEASES_FEED: &str = "https://github.com/Orisn/fucha/releases.atom";
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
 const MAX_RELEASE_RESPONSE: u64 = 4 * 1024 * 1024;
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 const MAX_FEED_RESPONSE: u64 = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_RESPONSE: u64 = 256 * 1024;
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STAGED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_STAGED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const OLD_SUFFIX: &str = ".fucha-old";
+#[cfg(not(feature = "standalone-distribution"))]
 const RESTART_PROBE: Duration = Duration::from_secs(2);
 const OLD_FILE_CLEANUP_DELAY: Duration = Duration::from_secs(5);
 
@@ -74,6 +86,9 @@ struct GitHubRelease {
     draft: bool,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
+    #[cfg(any(test, feature = "standalone-distribution"))]
+    #[serde(default)]
+    prerelease: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,12 +101,14 @@ struct GitHubAsset {
 }
 
 #[derive(Debug)]
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 struct Swap {
     target: PathBuf,
     backup: Option<PathBuf>,
     installed: bool,
 }
 
+#[cfg(not(feature = "standalone-distribution"))]
 pub fn current_version() -> Version {
     Version::parse(CURRENT_VERSION).expect("Cargo package version must be valid semver")
 }
@@ -100,6 +117,7 @@ pub fn is_supported() -> bool {
     cfg!(all(target_os = "windows", target_arch = "x86_64"))
 }
 
+#[cfg(not(feature = "standalone-distribution"))]
 pub fn check_latest() -> Result<Option<Release>, String> {
     if !is_supported() {
         return Err("自动更新目前仅支持 Windows x64 预览版".into());
@@ -107,6 +125,7 @@ pub fn check_latest() -> Result<Option<Release>, String> {
     check_for(&current_version())
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn check_for(current: &Version) -> Result<Option<Release>, String> {
     let client = http_client(Duration::from_secs(25))?;
     match check_from_url(&client, RELEASES_URL, current) {
@@ -116,6 +135,7 @@ fn check_for(current: &Version) -> Result<Option<Release>, String> {
     }
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .https_only(true)
@@ -126,6 +146,7 @@ fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
         .map_err(|error| format!("无法初始化更新请求：{error}"))
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn check_from_url(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -152,6 +173,263 @@ fn check_from_url(
     Ok(select_update(&releases, current))
 }
 
+#[cfg(feature = "standalone-distribution")]
+pub fn check_standalone() -> Result<Option<Release>, String> {
+    if !is_supported() {
+        return Err("独立版自动更新仅支持 Windows x64".into());
+    }
+    let current = crate::standalone_distribution::version()?;
+    let client = standalone_client(Duration::from_secs(25))?;
+    let mut response = client
+        .get(RELEASES_URL)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .map_err(network_error)?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "GitHub 返回错误（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    let body = read_bounded(&mut response, MAX_RELEASE_RESPONSE)
+        .map_err(|e| format!("读取独立版更新信息失败：{e}"))?;
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_slice(&body).map_err(|_| "GitHub 返回了无法识别的独立版更新信息")?;
+    Ok(select_standalone(&releases, &current))
+}
+
+#[cfg(any(test, feature = "standalone-distribution"))]
+fn select_standalone(releases: &[GitHubRelease], current: &Version) -> Option<Release> {
+    use crate::pair_updates::{asset_name, release_version};
+    releases
+        .iter()
+        .filter(|r| !r.draft && r.prerelease)
+        .filter_map(|release| {
+            let version = release_version(&release.tag_name)?;
+            if &version <= current {
+                return None;
+            }
+            let asset = asset_name(&version);
+            let setup = format!("{}-setup.exe", asset.strip_suffix(".zip")?);
+            let base = format!(
+                "https://github.com/Orisn/fucha/releases/download/{}",
+                release.tag_name
+            );
+            let exact = |name: &str| -> Option<&GitHubAsset> {
+                let matches: Vec<_> = release
+                    .assets
+                    .iter()
+                    .filter(|item| {
+                        item.name == name && item.browser_download_url == format!("{base}/{name}")
+                    })
+                    .collect();
+                if let [only] = matches.as_slice() {
+                    Some(*only)
+                } else {
+                    None
+                }
+            };
+            let zip = exact(&asset)?;
+            let setup = exact(&setup)?;
+            let sums = exact(CHECKSUMS_ASSET)?;
+            if zip.size == 0
+                || zip.size > MAX_UPDATE_BYTES
+                || setup.size == 0
+                || setup.size > MAX_UPDATE_BYTES
+                || sums.size == 0
+                || sums.size > MAX_CHECKSUMS_RESPONSE
+            {
+                return None;
+            }
+            let digest = normalize_digest(zip.digest.as_deref()?)?;
+            normalize_digest(setup.digest.as_deref()?)?;
+            Some(Release {
+                version,
+                tag: release.tag_name.clone(),
+                asset_name: asset,
+                asset_url: zip.browser_download_url.clone(),
+                asset_size: Some(zip.size),
+                digest: Some(digest),
+                checksums_url: Some(sums.browser_download_url.clone()),
+            })
+        })
+        .max_by(|a, b| a.version.cmp(&b.version))
+}
+
+#[cfg(feature = "standalone-distribution")]
+fn standalone_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .https_only(true)
+        .user_agent("fucha-standalone-updater")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5
+                && attempt.url().scheme() == "https"
+                && attempt.url().port().is_none()
+                && attempt.url().username().is_empty()
+                && attempt.url().password().is_none()
+                && matches!(
+                    attempt.url().host_str(),
+                    Some(
+                        "github.com"
+                            | "api.github.com"
+                            | "release-assets.githubusercontent.com"
+                            | "objects.githubusercontent.com"
+                    )
+                )
+            {
+                attempt.follow()
+            } else {
+                attempt.error("outside standalone update hosts")
+            }
+        }))
+        .build()
+        .map_err(|e| format!("无法初始化独立版更新请求：{e}"))
+}
+
+#[cfg(feature = "standalone-distribution")]
+pub fn stage_standalone(release: &Release) -> Result<PathBuf, String> {
+    use crate::pair_updates::{asset_name, release_version};
+    if !is_supported()
+        || release_version(&release.tag).as_ref() != Some(&release.version)
+        || release.version <= crate::standalone_distribution::version()?
+        || release.asset_name != asset_name(&release.version)
+        || release.asset_url
+            != format!(
+                "https://github.com/Orisn/fucha/releases/download/{}/{}",
+                release.tag, release.asset_name
+            )
+    {
+        return Err("不接受其他发布渠道或倒退版本".into());
+    }
+    let expected = release
+        .digest
+        .as_deref()
+        .filter(|d| is_sha256_hex(d))
+        .ok_or("独立版更新缺 GitHub 的 SHA-256 摘要")?;
+    let base = crate::standalone_distribution::private_standalone_cache()?;
+    let client = standalone_client(Duration::from_secs(600))?;
+    let mut downloaded = tempfile::NamedTempFile::new_in(&base).map_err(|e| e.to_string())?;
+    let (size, hash) = download_asset(&client, release, downloaded.as_file_mut())?;
+    if Some(size) != release.asset_size || hash != expected {
+        return Err("独立版更新 ZIP 的大小或 SHA-256 不匹配".into());
+    }
+    stage_verified_pair_zip(downloaded.path(), &base, &release.version, size, expected)
+}
+
+#[cfg(feature = "standalone-distribution")]
+pub(crate) fn stage_verified_pair_zip(
+    path: &Path,
+    base: &Path,
+    version: &Version,
+    expected_size: u64,
+    expected: &str,
+) -> Result<PathBuf, String> {
+    use crate::pair_updates::Pair;
+    if expected_size == 0 || expected_size > MAX_UPDATE_BYTES || !is_sha256_hex(expected) {
+        return Err("独立版更新缺少已固定的 ZIP 大小或摘要".into());
+    }
+    // Copy the exact vetted bytes into a new private file first. The ZIP parser consumes this
+    // copy, not a replaceable file path passed in by a caller. Both HTTP and rehearsal use this.
+    let mut archive = tempfile::NamedTempFile::new_in(base).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err("不接受 Windows 重解析点作为更新 ZIP".into());
+        }
+    }
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != expected_size {
+        return Err("独立版 ZIP 不是预期大小的普通文件".into());
+    }
+    let mut from = File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(expected_size + 1);
+    let mut digest = Sha256::new();
+    let mut calculated = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    let output = archive.as_file_mut();
+    loop {
+        let n = from.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        calculated += n as u64;
+        digest.update(&buffer[..n]);
+        output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+    }
+    output.flush().map_err(|e| e.to_string())?;
+    if calculated != expected_size || hex(digest.finalize()) != expected {
+        return Err("独立版更新 ZIP 的大小或 SHA-256 不匹配".into());
+    }
+    check_standalone_zip_entries(archive.path())?;
+    let holder = tempfile::Builder::new()
+        .prefix("pending-")
+        .tempdir_in(base)
+        .map_err(|e| format!("无法创建更新暂存目录：{e}"))?;
+    extract_archive(archive.path(), holder.path())?;
+    let pair = Pair::verify_release(holder.path(), version).map_err(|e| e.to_string())?;
+    let nonce = holder
+        .path()
+        .file_name()
+        .and_then(|p| p.to_str())
+        .ok_or("暂存路径无效")?;
+    let verified = base.join(format!("verified-{}-{nonce}", pair.identity()));
+    fs::rename(holder.path(), &verified).map_err(|e| e.to_string())?;
+    Ok(verified)
+}
+
+#[cfg(any(feature = "standalone-distribution", test))]
+fn check_standalone_zip_entries(archive: &Path) -> Result<(), String> {
+    use crate::pair_updates::{CORE, GUI, MANIFEST, NOTICES};
+    use std::collections::HashSet;
+    let mut zip = ZipArchive::new(File::open(archive).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if zip.len() > 4096 {
+        return Err("独立版更新 ZIP 包含太多条目".into());
+    }
+    let mut unique = HashSet::new();
+    let mut required = HashSet::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().trim_end_matches('/');
+        if entry.is_symlink()
+            || !unique.insert(name.to_ascii_lowercase())
+            || name.contains(char::from(92))
+            || name.contains(':')
+            || name
+                .split('/')
+                .any(|p| p.is_empty() || matches!(p, "." | ".."))
+        {
+            return Err("独立版更新 ZIP 的路径冲突或不符合约定".into());
+        }
+        if matches!(name, GUI | CORE | MANIFEST) || NOTICES.contains(&name) {
+            if entry.is_dir() {
+                return Err("独立版可执行文件应为普通文件".into());
+            }
+            required.insert(name.to_owned());
+        } else if name != "ThirdParty"
+            && !(name.starts_with("ThirdParty/")
+                && name.split('/').all(|part| {
+                    !part.ends_with('.')
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                })
+                && (entry.is_dir() || name.ends_with(".txt")))
+        {
+            return Err("独立版更新 ZIP 的内容超出安装约定".into());
+        }
+    }
+    if required.len() != 3 + NOTICES.len() {
+        return Err("独立版更新 ZIP 缺少界面、内置核心、配对清单或许可说明".into());
+    }
+    Ok(())
+}
+
 fn network_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
         "连接 GitHub 超时，请稍后重试".into()
@@ -161,6 +439,7 @@ fn network_error(error: reqwest::Error) -> String {
         format!("网络请求失败：{error}")
     }
 }
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn select_update(releases: &[GitHubRelease], current: &Version) -> Option<Release> {
     releases
         .iter()
@@ -200,6 +479,7 @@ fn select_update(releases: &[GitHubRelease], current: &Version) -> Option<Releas
         .max_by(|a, b| a.version.cmp(&b.version))
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn check_from_feed(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -220,6 +500,7 @@ fn check_from_feed(
     select_update_from_feed(text, current)
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn select_update_from_feed(xml: &str, current: &Version) -> Result<Option<Release>, String> {
     let document =
         Document::parse(xml).map_err(|_| "备用更新源返回了无法识别的更新信息".to_owned())?;
@@ -257,6 +538,7 @@ fn select_update_from_feed(xml: &str, current: &Version) -> Result<Option<Releas
         .max_by(|a, b| a.version.cmp(&b.version)))
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn parse_release_version(tag: &str) -> Option<Version> {
     for prefix in ["gpui-preview-", "gpui-v", "fucha-v", "v"] {
         if let Some(rest) = tag.strip_prefix(prefix) {
@@ -280,6 +562,7 @@ fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
@@ -301,6 +584,7 @@ fn updates_root() -> Option<PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("fucha-gpui").join("updates"))
 }
 
+#[cfg(not(feature = "standalone-distribution"))]
 pub fn download_and_stage(release: &Release) -> Result<PathBuf, String> {
     if !is_supported() {
         return Err("自动更新目前仅支持 Windows x64 预览版".into());
@@ -310,6 +594,7 @@ pub fn download_and_stage(release: &Release) -> Result<PathBuf, String> {
     download_and_stage_with(&client, release, &root)
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn download_and_stage_with(
     client: &reqwest::blocking::Client,
     release: &Release,
@@ -329,6 +614,7 @@ fn download_and_stage_with(
     result
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn stage_into(
     client: &reqwest::blocking::Client,
     release: &Release,
@@ -351,6 +637,7 @@ fn stage_into(
     Ok(package)
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn expected_digest(
     client: &reqwest::blocking::Client,
     release: &Release,
@@ -431,7 +718,7 @@ fn read_bounded(reader: &mut impl Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-fn hex(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {
     let mut output = String::with_capacity(bytes.as_ref().len() * 2);
     for byte in bytes.as_ref() {
         let _ = write!(&mut output, "{byte:02x}");
@@ -439,6 +726,7 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
     output
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn reject_symlink(path: &Path) -> Result<(), String> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| format!("无法检查更新目录：{error}"))?;
@@ -510,6 +798,7 @@ fn safe_relative(path: &Path) -> bool {
         .all(|component| matches!(component, Component::Normal(_)))
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn package_root(version_dir: &Path) -> Option<PathBuf> {
     if version_dir.join("fucha-gpui.exe").is_file() {
         return Some(version_dir.to_owned());
@@ -530,7 +819,12 @@ fn package_root(version_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn validate_windows_exe(path: &Path) -> Result<(), String> {
+    validate_windows_binary(path, 2)
+}
+
+pub(crate) fn validate_windows_binary(path: &Path, subsystem: u16) -> Result<(), String> {
     let mut file = File::open(path).map_err(|error| format!("无法读取更新程序：{error}"))?;
     let length = file
         .metadata()
@@ -557,8 +851,8 @@ fn validate_windows_exe(path: &Path) -> Result<(), String> {
     if read_u16_at(&mut file, pe + 24)? != 0x20b {
         return Err("更新程序不是 64 位 PE".into());
     }
-    if read_u16_at(&mut file, pe + 24 + 68)? != 2 {
-        return Err("更新程序不是 Windows GUI 程序".into());
+    if read_u16_at(&mut file, pe + 24 + 68)? != subsystem {
+        return Err("更新程序使用了不正确的 Windows PE 子系统".into());
     }
     Ok(())
 }
@@ -581,6 +875,7 @@ fn read_u32_at(file: &mut File, offset: u64) -> Result<u32, String> {
     read_at(file, offset, &mut bytes)?;
     Ok(u32::from_le_bytes(bytes))
 }
+#[cfg(not(feature = "standalone-distribution"))]
 pub fn apply_staged_and_restart(
     staged: &Path,
     _release: &Release,
@@ -614,6 +909,7 @@ pub fn apply_staged_and_restart(
     }
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn swap_package_files(package: &Path, install_dir: &Path) -> Result<Vec<Swap>, String> {
     let mut files = Vec::new();
     collect_files(package, package, &mut files)?;
@@ -669,6 +965,7 @@ fn swap_package_files(package: &Path, install_dir: &Path) -> Result<Vec<Swap>, S
     Ok(changes)
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn collect_files(
     root: &Path,
     directory: &Path,
@@ -701,6 +998,7 @@ fn collect_files(
     Ok(())
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn backup_path(target: &Path) -> Result<PathBuf, String> {
     let name = target.file_name().ok_or("无效的安装文件路径")?;
     let mut backup = name.to_os_string();
@@ -708,6 +1006,7 @@ fn backup_path(target: &Path) -> Result<PathBuf, String> {
     Ok(target.with_file_name(backup))
 }
 
+#[cfg(any(test, not(feature = "standalone-distribution")))]
 fn rollback_changes(changes: &[Swap]) {
     for change in changes.iter().rev() {
         if change.installed {
@@ -808,6 +1107,158 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn standalone_selector_requires_the_exact_complete_prerelease_and_does_not_mix_channels() {
+        let exact = |tag: &str, prefix: &str| {
+            let stem = format!("{prefix}-0.2.7-windows-x64");
+            let asset = |name: String| {
+                serde_json::json!({
+                    "name": name, "browser_download_url": format!("https://github.com/Orisn/fucha/releases/download/{tag}/{name}"),
+                    "size": 100_u64, "digest": format!("sha256:{}", "a".repeat(64)),
+                })
+            };
+            serde_json::json!({"tag_name":tag, "prerelease":true, "assets":[
+                asset(format!("{stem}.zip")), asset(format!("{stem}-setup.exe")), asset("SHA256SUMS.txt".into())
+            ]})
+        };
+        let old = exact("gpui-preview-0.2.7", "Fucha-GPUI-Preview");
+        let standalone = exact("gpui-standalone-preview-0.2.7", "Fucha-Standalone-Preview");
+        let current = Version::new(0, 2, 6);
+        let parse = |values: Vec<serde_json::Value>| {
+            serde_json::from_value::<Vec<GitHubRelease>>(serde_json::json!(values)).unwrap()
+        };
+        let releases = parse(vec![old.clone(), standalone.clone()]);
+        assert_eq!(
+            select_standalone(&releases, &current).unwrap().tag,
+            "gpui-standalone-preview-0.2.7"
+        );
+        assert_eq!(
+            select_update(&releases, &current).unwrap().tag,
+            "gpui-preview-0.2.7"
+        );
+        let mut missing_setup = standalone.clone();
+        missing_setup["assets"].as_array_mut().unwrap().remove(1);
+        let mut false_location = standalone.clone();
+        false_location["assets"][0]["browser_download_url"] =
+            "https://example.invalid/dont-download.zip".into();
+        let mut stable = standalone.clone();
+        stable["prerelease"] = false.into();
+        for item in [old, missing_setup, false_location, stable] {
+            assert!(select_standalone(&parse(vec![item]), &current).is_none());
+        }
+        assert!(select_standalone(&parse(vec![standalone]), &Version::new(0, 2, 8)).is_none());
+    }
+
+    #[test]
+    fn standalone_zip_requires_both_regular_executables_and_pair_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("verify.zip");
+        let accept = vec![
+            ("fucha-gpui.exe", &b"GUI"[..]),
+            ("fucha-owned-runtime.exe", &b"Core"[..]),
+            ("fucha-standalone-pair.json", &b"metadata"[..]),
+            ("LICENSE.txt", &b"license"[..]),
+            ("ATTRIBUTION.txt", &b"attribution"[..]),
+            ("SOURCE.txt", &b"source"[..]),
+            ("开始阅读.txt", &b"read me"[..]),
+            ("ThirdParty/GUI/a/1-LICENSE.txt", &b"License"[..]),
+        ];
+        std::fs::write(&path, zip_bytes(&accept)).unwrap();
+        assert!(check_standalone_zip_entries(&path).is_ok());
+        let missing_core = [&accept[..1], &accept[2..]].concat();
+        std::fs::write(&path, zip_bytes(&missing_core)).unwrap();
+        assert!(check_standalone_zip_entries(&path).is_err());
+        let unexpected = [
+            &accept[..],
+            &[("data/downloads.json", &b"not a program file"[..])],
+        ]
+        .concat();
+        std::fs::write(&path, zip_bytes(&unexpected)).unwrap();
+        assert!(check_standalone_zip_entries(&path).is_err());
+    }
+
+    #[cfg(feature = "standalone-distribution")]
+    #[test]
+    fn common_zip_ingress_rejects_unmatched_digest_and_track_before_sealing_pair() {
+        use crate::pair_updates::{self, Pair};
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let archive = temp.path().join("input.zip");
+        let gui = fake_pe();
+        let mut core = fake_pe();
+        core[220..222].copy_from_slice(&3_u16.to_le_bytes());
+        let version = Version::parse("0.2.0-preview.2").unwrap();
+        let generate = |track: &str| {
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "schema":1,"profile_schema":1,"wire":pair_updates::OWNED_WIRE,
+                "version":version.to_string(),"source":"a".repeat(40),"track":track,
+                "gui_sha256":hex(Sha256::digest(&gui)), "core_sha256":hex(Sha256::digest(&core))
+            }))
+            .unwrap();
+            zip_bytes(&[
+                (pair_updates::GUI, &gui),
+                (pair_updates::CORE, &core),
+                (pair_updates::MANIFEST, &manifest),
+                ("LICENSE.txt", b"license"),
+                ("ATTRIBUTION.txt", b"attribution"),
+                ("SOURCE.txt", b"source"),
+                ("开始阅读.txt", b"read me"),
+            ])
+        };
+        let bytes = generate(pair_updates::TRACK);
+        std::fs::write(&archive, &bytes).unwrap();
+        let valid_hash = hex(Sha256::digest(&bytes));
+        assert!(
+            stage_verified_pair_zip(
+                &archive,
+                &cache,
+                &version,
+                bytes.len() as u64,
+                &"0".repeat(64)
+            )
+            .is_err()
+        );
+        assert!(
+            stage_verified_pair_zip(
+                &archive,
+                &cache,
+                &version,
+                bytes.len() as u64 - 1,
+                &valid_hash
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        let false_track = if pair_updates::TRACK == "release" {
+            "rehearsal"
+        } else {
+            "release"
+        };
+        let wrong = generate(false_track);
+        std::fs::write(&archive, &wrong).unwrap();
+        assert!(
+            stage_verified_pair_zip(
+                &archive,
+                &cache,
+                &version,
+                wrong.len() as u64,
+                &hex(Sha256::digest(&wrong))
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+
+        std::fs::write(&archive, &bytes).unwrap();
+        let staged =
+            stage_verified_pair_zip(&archive, &cache, &version, bytes.len() as u64, &valid_hash)
+                .unwrap();
+        let exact = Pair::verify_release(&staged, &version).unwrap();
+        let leaf = staged.file_name().and_then(|p| p.to_str()).unwrap();
+        assert!(leaf.starts_with(&format!("verified-{}-", exact.identity())));
+        assert_eq!(std::fs::read(staged.join("SOURCE.txt")).unwrap(), b"source");
     }
 
     fn release_for(zip: &[u8], digest: bool, checksums: Option<String>) -> Release {

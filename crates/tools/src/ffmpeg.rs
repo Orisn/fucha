@@ -99,8 +99,17 @@ pub async fn install_latest(
     net: &mdm_engine::Options,
     progress: Option<&crate::update::Progress>,
 ) -> Result<Installed, Error> {
+    install_scoped(dir, net, progress, false).await
+}
+
+pub(crate) async fn install_scoped(
+    dir: &Path,
+    net: &mdm_engine::Options,
+    progress: Option<&crate::update::Progress>,
+    owned_direct: bool,
+) -> Result<Installed, Error> {
     // The person's own copy: theirs to update (#51).
-    if let Some(mine) = crate::chosen::chosen(dir, crate::chosen::Helper::Ffmpeg) {
+    if !owned_direct && let Some(mine) = crate::chosen::chosen(dir, crate::chosen::Helper::Ffmpeg) {
         return Ok(mine);
     }
     if !cfg!(windows) {
@@ -108,9 +117,16 @@ pub async fn install_latest(
             "ffmpeg build for this system (install ffmpeg)".into(),
         ));
     }
-    let client = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
-        .user_agent(crate::USER_AGENT)
-        .build()?;
+    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
+        .user_agent(crate::USER_AGENT);
+    // The optional owned path is an explicitly direct transaction. No system proxy,
+    // chosen executables, browser config or inherited account storage is consulted.
+    let client = if owned_direct {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+    .build()?;
     let body = client
         .get(RELEASES)
         .send()

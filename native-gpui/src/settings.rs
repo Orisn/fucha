@@ -27,15 +27,19 @@ impl Default for Preferences {
     }
 }
 
-fn file() -> Option<PathBuf> {
+fn file(owned: bool) -> Option<PathBuf> {
     Some(
         dirs::config_dir()?
-            .join("fucha-gpui")
+            .join(if owned {
+                "fucha-standalone-dev"
+            } else {
+                "fucha-gpui"
+            })
             .join("preferences.json"),
     )
 }
-fn read_preferences() -> Result<Preferences, String> {
-    let path = file().ok_or("找不到系统配置目录")?;
+fn read_preferences(owned: bool) -> Result<Preferences, String> {
+    let path = file(owned).ok_or("找不到系统配置目录")?;
     let data = match std::fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
@@ -46,24 +50,38 @@ fn read_preferences() -> Result<Preferences, String> {
 
 impl Preferences {
     pub fn load() -> Result<Self, String> {
-        let prefs = read_preferences()?;
+        let prefs = read_preferences(false)?;
         crate::model::check_dir(&prefs.directory)?;
         Ok(prefs)
     }
 
     pub fn load_auto_update() -> bool {
-        read_preferences()
+        read_preferences(false)
             .map(|prefs| prefs.auto_update)
             .unwrap_or(true)
     }
 
     pub fn save_auto_update(auto_update: bool) -> Result<(), String> {
-        let mut prefs = read_preferences().unwrap_or_default();
+        let mut prefs = read_preferences(false).unwrap_or_default();
         prefs.auto_update = auto_update;
         prefs.save()
     }
+    pub fn load_owned() -> Result<Self, String> {
+        let prefs = read_preferences(true)?;
+        Ok(Self {
+            directory: String::new(),
+            auto_update: cfg!(feature = "standalone-distribution") && prefs.auto_update,
+            ..prefs
+        })
+    }
+    pub fn save_owned(&self) -> Result<(), String> {
+        self.save_in(true)
+    }
     pub fn save(&self) -> Result<(), String> {
-        let path = file().ok_or("找不到系统配置目录")?;
+        self.save_in(false)
+    }
+    fn save_in(&self, owned: bool) -> Result<(), String> {
+        let path = file(owned).ok_or("找不到系统配置目录")?;
         let dir = path.parent().ok_or("无效的配置路径")?;
         let fail = |_| "无法写入原生端偏好";
         std::fs::create_dir_all(dir).map_err(fail)?;

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "浮槎链接交接",
+  "version": "0.1.0",
+  "description": "仅在你右键选择时将当前链接交给浮槎核对，不接管浏览器下载。",
+  "permissions": [
+    "contextMenus",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "浮槎链接交接"
+  }
+}

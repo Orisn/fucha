@@ -24,6 +24,7 @@ use librqbit::{
 
 pub mod blocklist;
 mod names;
+mod owned_destination;
 pub mod trackers;
 pub use names::UnsafeName;
 
@@ -485,8 +486,131 @@ fn id(hash: &str) -> Result<TorrentIdOrHash, TorrentError> {
     TorrentIdOrHash::parse(hash).map_err(|_| TorrentError::Unknown)
 }
 
+/// A controlled Fucha session, to be opened only after an explicit user's torrent action
+/// with the Fucha profile/instance lock held. This API does not expose legacy session import.
+pub struct OwnedTorrents {
+    inner: Torrents,
+    private_downloads: PathBuf,
+}
+impl OwnedTorrents {
+    /// Pass owned profile paths and explicit direct or unauthenticated SOCKS5 mode only.
+    pub async fn start(
+        private_state: PathBuf,
+        private_downloads: PathBuf,
+        socks: Option<String>,
+    ) -> Result<Self, TorrentError> {
+        if !private_state.is_absolute() || !private_downloads.is_absolute() {
+            return Err(engine("owned torrent paths must be absolute"));
+        }
+        if let Some(proxy) = &socks {
+            let p = url::Url::parse(proxy).map_err(|_| engine("invalid owned SOCKS proxy"))?;
+            if !matches!(p.scheme(), "socks5" | "socks5h")
+                || !p.has_host()
+                || p.port().is_none_or(|p| p == 0)
+                || !p.username().is_empty()
+                || p.password().is_some()
+                || !matches!(p.path(), "" | "/")
+                || p.query().is_some()
+                || p.fragment().is_some()
+            {
+                return Err(engine(
+                    "owned peers require explicit direct or unauthenticated SOCKS5",
+                ));
+            }
+        }
+        owned_destination::directory(&private_state).map_err(engine)?;
+        owned_destination::directory(&private_downloads).map_err(engine)?;
+        let cfg = Config {
+            listen: false,
+            upnp: false,
+            dht: false,
+            lsd: false,
+            proxy: socks,
+            ..Config::new(private_state)
+        };
+        let inner = Torrents::start_with_persistence(cfg, false).await?;
+        Ok(Self {
+            inner,
+            private_downloads,
+        })
+    }
+
+    /// Reuse the MDM transport's exact metadata and file validation. Never hand its
+    /// overwrite-capable lower layer arbitrary folders or unowned files.
+    pub async fn add_explicit(
+        &self,
+        torrent: &[u8],
+        expected_hash: &str,
+        selected: Option<Vec<usize>>,
+        resume: bool,
+    ) -> Result<String, TorrentError> {
+        let files = files_from_bytes(torrent)?;
+        let decoded =
+            librqbit::torrent_from_bytes(torrent).map_err(|_| TorrentError::NotATorrent)?;
+        let hash = decoded.info_hash.as_string();
+        if hash != expected_hash {
+            return Err(engine(
+                "owned torrent bytes differ from the recorded information hash",
+            ));
+        }
+        if let Some(indices) = &selected {
+            let unique: HashSet<_> = indices.iter().copied().collect();
+            if indices.is_empty()
+                || unique.len() != indices.len()
+                || unique
+                    .iter()
+                    .any(|&i| files.get(i).is_none_or(|f| f.padding))
+            {
+                return Err(engine("invalid owned torrent file selection"));
+            }
+        }
+        // Even unselected files can contain pieces shared with the selected files.
+        let paths: Vec<_> = files
+            .into_iter()
+            .filter(|f| !f.padding)
+            .map(|f| f.path)
+            .collect();
+        let dest =
+            owned_destination::owned_destination(&self.private_downloads, &hash, &paths, resume)
+                .map_err(engine)?;
+        self.inner
+            .add(torrent, &dest, selected, Vec::new(), false)
+            .await
+    }
+
+    /// Explicit magnet metadata retrieval only, using this same private session.
+    /// The application must ask before calling; it doesn't add a download.
+    pub async fn magnet_metadata(&self, link: &str, wait: Duration) -> Result<Meta, TorrentError> {
+        let source = Source::magnet(link).ok_or(TorrentError::NotATorrent)?;
+        self.inner
+            .metadata(&source, wait.min(Duration::from_secs(30)), None)
+            .await
+    }
+    pub fn set_download_limit(&self, rate: Option<u64>) {
+        self.inner.set_download_limit(rate);
+    }
+    pub fn stats(&self, hash: &str) -> Result<Stats, TorrentError> {
+        self.inner.stats(hash)
+    }
+    pub async fn pause(&self, hash: &str) -> Result<(), TorrentError> {
+        self.inner.pause(hash).await
+    }
+    pub async fn forget_keep_files(&self, hash: &str) -> Result<(), TorrentError> {
+        self.inner.remove(hash, false).await
+    }
+    pub async fn stop(&self) {
+        self.inner.stop().await;
+    }
+}
 impl Torrents {
     pub async fn start(cfg: Config) -> Result<Torrents, TorrentError> {
+        Self::start_with_persistence(cfg, true).await
+    }
+
+    async fn start_with_persistence(
+        cfg: Config,
+        restore_legacy: bool,
+    ) -> Result<Torrents, TorrentError> {
         std::fs::create_dir_all(&cfg.state_dir).map_err(engine)?;
         let proxied = cfg.proxy.is_some();
         let v4_only = cfg.bind.as_ref().is_some_and(Bind::v4_only);
@@ -562,8 +686,10 @@ impl Torrents {
                 _ => None,
             },
             bind_ip,
-            fastresume: true,
-            persistence: Some(SessionPersistenceConfig::Json {
+            // Owned Fucha reloads its own manifest rather than trusting any output folder
+            // read from librqbit's separate persistent session DB.
+            fastresume: restore_legacy,
+            persistence: restore_legacy.then(|| SessionPersistenceConfig::Json {
                 folder: Some(cfg.state_dir.join("session")),
             }),
             // Major and minor only: the exact build would help someone aiming at one (#40).
@@ -575,10 +701,20 @@ impl Torrents {
             // Its HTTP clients (trackers, UPnP) with MDM's TLS setup: on a system without CA
             // certificates librqbit's own can't be built and the session wouldn't start; with
             // it, plain HTTP trackers work and HTTPS ones fail saying why (mdm_engine::tls).
-            configure_http_client: Some(Arc::new(mdm_engine::tls::configure)),
+            configure_http_client: Some(Arc::new(move |builder| {
+                // rqbit attaches an explicit SOCKS proxy before invoking this hook. Keep it,
+                // but eliminate reqwest's implicit system proxy for explicit Fucha direct mode.
+                if !restore_legacy && !proxied {
+                    mdm_engine::tls::configure(builder.no_proxy())
+                } else {
+                    mdm_engine::tls::configure(builder)
+                }
+            })),
             ..Default::default()
         };
-        prepare_saved(&cfg.state_dir.join("session"), proxied);
+        if restore_legacy {
+            prepare_saved(&cfg.state_dir.join("session"), proxied);
+        }
         // With its causes: "error starting listeners: error binding: …" says why (an adapter's
         // address gone, #143).
         let session = Session::new_with_opts(cfg.state_dir.join("unsorted"), opts)

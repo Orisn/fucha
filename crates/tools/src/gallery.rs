@@ -139,7 +139,16 @@ pub async fn install_latest(
     net: &mdm_engine::Options,
     progress: Option<&crate::update::Progress>,
 ) -> Result<Installed, Error> {
-    if let Some(mine) = chosen::chosen(dir, chosen::Helper::GalleryDl) {
+    install_scoped(dir, net, progress, false).await
+}
+
+pub(crate) async fn install_scoped(
+    dir: &Path,
+    net: &mdm_engine::Options,
+    progress: Option<&crate::update::Progress>,
+    owned_direct: bool,
+) -> Result<Installed, Error> {
+    if !owned_direct && let Some(mine) = chosen::chosen(dir, chosen::Helper::GalleryDl) {
         return Ok(mine);
     }
     let Some(asset) = asset() else {
@@ -147,9 +156,16 @@ pub async fn install_latest(
             "build for this system: install gallery-dl with the system's packages (Homebrew, pip) and choose it in Helpers".into(),
         ));
     };
-    let client = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
-        .user_agent(crate::USER_AGENT)
-        .build()?;
+    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
+        .user_agent(crate::USER_AGENT);
+    // The optional owned path is an explicitly direct transaction. No system proxy,
+    // chosen executables, browser config or inherited account storage is consulted.
+    let client = if owned_direct {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+    .build()?;
     let body = crate::get_bytes(&client, RELEASES).await?;
     let release: Release =
         serde_json::from_slice(&body).map_err(|e| Error::BadRelease(e.to_string()))?;

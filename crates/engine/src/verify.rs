@@ -166,6 +166,11 @@ fn strength(a: Algo) -> u8 {
     }
 }
 
+/// SHA-256 of already-read bytes (no second access to the original path).
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(data))
+}
+
 /// The file's hash with `algo` (reads the whole file; call off the async threads).
 pub fn digest(path: &Path, algo: Algo) -> std::io::Result<Vec<u8>> {
     let mut f = std::fs::File::open(path)?;

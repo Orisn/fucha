@@ -474,6 +474,10 @@ impl Settings {
     /// (and the keychain is asked to take it). Serialized inside `secrets::prepared`, where these
     /// fields go as they are. Also called at start: secrets from before go to the keychain then.
     pub fn for_disk(&self) -> Settings {
+        if !crate::secrets::allows_legacy() {
+            // Serialization will reject any nonempty credential fields instead of erasing them.
+            return self.clone();
+        }
         let mut pass = crate::secrets::pass();
         let mut disk = self.clone();
         let mut keys = std::collections::HashSet::new();
@@ -1169,6 +1173,9 @@ mod sealed_logins {
         v: &[(String, String, String)],
         s: S,
     ) -> Result<S::Ok, S::Error> {
+        if !crate::secrets::allows_legacy() && !v.is_empty() {
+            return Err(serde::ser::Error::custom("site logins disabled"));
+        }
         if crate::secrets::is_prepared() {
             return v.serialize(s);
         }
@@ -1182,6 +1189,9 @@ mod sealed_logins {
         d: D,
     ) -> Result<Vec<(String, String, String)>, D::Error> {
         let v = Vec::<(String, String, String)>::deserialize(d)?;
+        if !crate::secrets::allows_legacy() && !v.is_empty() {
+            return Err(serde::de::Error::custom("site logins disabled"));
+        }
         Ok(v.into_iter()
             .map(|(site, user, pw)| (site, user, open(&pw)))
             .collect())
@@ -1206,6 +1216,9 @@ pub(crate) mod sealed {
     const PLAIN: &str = "plain:";
 
     pub fn serialize<S: Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+        if !crate::secrets::allows_legacy() && !v.is_empty() {
+            return Err(serde::ser::Error::custom("credentials disabled"));
+        }
         if crate::secrets::is_prepared() {
             return s.serialize_str(v);
         }
@@ -1213,10 +1226,17 @@ pub(crate) mod sealed {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-        Ok(open(&String::deserialize(d)?))
+        let stored = String::deserialize(d)?;
+        if !crate::secrets::allows_legacy() && !stored.is_empty() {
+            return Err(serde::de::Error::custom("credentials disabled"));
+        }
+        Ok(open(&stored))
     }
 
     pub(crate) fn seal(pw: &str) -> String {
+        if !crate::secrets::allows_legacy() {
+            return String::new();
+        }
         #[cfg(windows)]
         if !pw.is_empty()
             && let Some(sealed) = mdm_platform::protect(pw)
@@ -1242,6 +1262,9 @@ pub(crate) mod sealed {
     }
 
     pub(crate) fn open(stored: &str) -> String {
+        if !crate::secrets::allows_legacy() {
+            return String::new();
+        }
         // Read as the disk has it (store::keep_generations only checks that a list reads).
         if crate::secrets::is_prepared() {
             return stored.to_owned();

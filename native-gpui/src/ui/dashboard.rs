@@ -172,6 +172,7 @@ impl Dashboard {
         if !self.list.queues.is_empty() {
             nav = nav.child(hint("队列", cx).px_2().pt_4().pb_1());
             for (i, q) in self.list.queues.iter().enumerate() {
+                let queue_name = q.name.clone();
                 let cmd = Command::Queue {
                     start: !q.running,
                     name: q.name.clone(),
@@ -203,7 +204,19 @@ impl Dashboard {
                                 .on_click(
                                     cx.listener(move |v, _, _, cx| v.execute(cmd.clone(), cx)),
                                 ),
-                        ),
+                        )
+                        .when(self.mode == Mode::Owned, |r| {
+                            r.child(
+                                Button::new(("queue-order", i))
+                                    .small()
+                                    .ghost()
+                                    .label("编排")
+                                    .disabled(!self.ready())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.show_queue_order(queue_name.clone(), w, cx)
+                                    })),
+                            )
+                        }),
                 );
             }
         }
@@ -396,6 +409,15 @@ impl Dashboard {
                         .prefix(IconName::Search),
                 ),
             )
+            .when(self.mode == Mode::Owned, |r| {
+                r.child(
+                    Button::new("open-rss")
+                        .small()
+                        .label("RSS")
+                        .disabled(!self.ready())
+                        .on_click(cx.listener(|v, _, w, cx| v.open_rss(w, cx))),
+                )
+            })
             .child(
                 marine_primary(Button::new("add"), self.ready(), cx)
                     .debug_selector(|| "add".into())
@@ -560,14 +582,19 @@ impl Dashboard {
                                 v.mode == Mode::Live && Path::new(&task.path).is_absolute(),
                                 task.status,
                                 v.endpoint.clone(),
+                                v.mode == Mode::Owned
+                                    && id < OWNED_FIRST_NON_FILE
+                                    && task.status == Status::Complete
+                                    && super::archives::supported_name(&task.file),
                             ))
                         })
                         .ok()
                         .flatten();
-                    let Some((can_reveal, status, endpoint)) = data else {
+                    let Some((can_reveal, status, endpoint, can_extract)) = data else {
                         return menu.label("此任务已不在列表中");
                     };
                     let reveal = owner.clone();
+                    let extraction = owner.clone();
                     let ep = endpoint.clone();
                     let menu = menu
                         .item(
@@ -578,6 +605,16 @@ impl Dashboard {
                                     let _ = reveal.update(cx, |v, cx| v.reveal_row(id, &ep, cx));
                                 }),
                         )
+                        .when(can_extract, |m| {
+                            m.item(
+                                PopupMenuItem::new("解压到新目录")
+                                    .icon(IconName::FolderOpen)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = extraction
+                                            .update(cx, |v, cx| v.show_archive(id, window, cx));
+                                    }),
+                            )
+                        })
                         .separator();
                     [
                         (Action::Remove, IconName::ListMinus),
@@ -688,7 +725,7 @@ impl Dashboard {
         &mut self,
         id: u64,
         action: Action,
-        expected: &Option<Arc<Endpoint>>,
+        expected: &Option<Arc<Control>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -717,7 +754,7 @@ impl Dashboard {
         );
     }
 
-    fn reveal_row(&mut self, id: u64, expected: &Option<Arc<Endpoint>>, cx: &mut Context<Self>) {
+    fn reveal_row(&mut self, id: u64, expected: &Option<Arc<Control>>, cx: &mut Context<Self>) {
         if !self.ready()
             || self.mode != Mode::Live
             || self.endpoint != *expected

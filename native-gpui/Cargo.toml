@@ -8,6 +8,18 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
+default-run = "fucha-gpui"
+
+# Independent distribution, developer and acceptance builds. GPUI preview still uses its old channel.
+[features]
+standalone = []
+standalone-distribution = ["standalone"]
+edge-handoff = ["standalone"]
+
+[[bin]]
+name = "fucha-edge-host"
+path = "src/bin/fucha-edge-host.rs"
+required-features = ["edge-handoff"]
 
 [dependencies]
 gpui = "=0.3.0"

@@ -9,6 +9,7 @@ pub mod ffmpeg;
 pub mod gallery;
 mod macos;
 mod openpgp;
+pub mod owned_install;
 pub mod pages;
 pub mod playlist;
 pub mod proc;
@@ -270,13 +271,29 @@ pub async fn install_latest(
     net: &mdm_engine::Options,
     progress: Option<&update::Progress>,
 ) -> Result<Installed, Error> {
+    install_scoped(dir, net, progress, false).await
+}
+
+pub(crate) async fn install_scoped(
+    dir: &Path,
+    net: &mdm_engine::Options,
+    progress: Option<&crate::update::Progress>,
+    owned_direct: bool,
+) -> Result<Installed, Error> {
     // The person's own copy: theirs to update (#51).
-    if let Some(mine) = chosen::chosen(dir, chosen::Helper::YtDlp) {
+    if !owned_direct && let Some(mine) = chosen::chosen(dir, chosen::Helper::YtDlp) {
         return Ok(mine);
     }
-    let client = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
-        .user_agent(USER_AGENT)
-        .build()?;
+    let builder =
+        mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?.user_agent(USER_AGENT);
+    // The optional owned path is an explicitly direct transaction. No system proxy,
+    // chosen executables, browser config or inherited account storage is consulted.
+    let client = if owned_direct {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+    .build()?;
     let body = client
         .get(RELEASES)
         .send()
@@ -495,3 +512,6 @@ mod tests {
         assert!(put(dir.path(), "yt-dlp", "../evil", name, b"x", "https://x/").is_err());
     }
 }
+
+// Private-profile Fucha media process boundary.
+pub mod owned_media;

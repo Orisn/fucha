@@ -2,7 +2,7 @@ use super::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{alert::Alert, switch::Switch};
 
-fn panel(
+pub(super) fn panel(
     title: &'static str,
     subtitle: &str,
     fields: Div,
@@ -70,16 +70,16 @@ impl Dashboard {
     fn update_summary(&self) -> String {
         match &self.update {
             UpdateState::Idle => {
-                format!("当前版本 v{}，尚未检查更新。", updater::CURRENT_VERSION)
+                format!("当前版本 v{}，尚未检查更新。", updater::displayed_version())
             }
             UpdateState::Checking => "正在检查 GitHub Releases…".into(),
             UpdateState::UpToDate => {
-                format!("当前版本 v{}，已是最新版本。", updater::CURRENT_VERSION)
+                format!("当前版本 v{}，已是最新版本。", updater::displayed_version())
             }
             UpdateState::Available(release) => format!(
                 "发现新版本 v{}（当前 v{}）。",
                 release.version,
-                updater::CURRENT_VERSION
+                updater::displayed_version()
             ),
             UpdateState::Downloading(release) => {
                 format!("正在下载并校验 v{}…", release.version)
@@ -105,14 +105,14 @@ impl Dashboard {
         }
     }
 
-    fn back(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn back(&self, cx: &mut Context<Self>) -> Button {
         Button::new("cancel")
             .debug_selector(|| "cancel".into())
             .label("取消")
             .disabled(self.submitting)
             .on_click(cx.listener(|v, _, w, cx| v.cancel_panel(w, cx)))
     }
-    fn panel_close(&self, cx: &mut Context<Self>) -> Button {
+    pub(super) fn panel_close(&self, cx: &mut Context<Self>) -> Button {
         Button::new("dismiss-panel")
             .small()
             .ghost()
@@ -124,6 +124,9 @@ impl Dashboard {
     }
 
     fn dir_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        if self.mode == Mode::Owned {
+            return group("保存目录", hint("使用浮槎独立下载目录", cx));
+        }
         group(
             "保存目录",
             row()
@@ -163,15 +166,71 @@ impl Dashboard {
         }
     }
 
+    fn transfers_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut controls = col().gap_3();
+        if let Some(cfg) = &self.transfer_draft {
+            let busy = self.transfer_busy || self.submitting || self.closing;
+            let kind = match &cfg.proxy {
+                ProxyMode::Direct => 0,
+                ProxyMode::System => 1,
+                ProxyMode::Manual(_) => 2,
+            };
+            controls = controls
+                .child(group("每任务连接数", quiet_input(&self.transfer_connections, "每任务连接数", busy, window, cx)))
+                .child(group("每队列同时下载数", quiet_input(&self.transfer_queue, "每队列同时下载数", busy, window, cx)))
+                .child(group("普通文件总限速（KiB/s，0 不限）", quiet_input(&self.transfer_speed, "总限速", busy, window, cx)))
+                .child(group("代理", row().gap_2().children(
+                    ["直连", "跟随系统", "手动"].into_iter().enumerate().map(|(id, label)| {
+                        Button::new(("proxy", id)).label(label).small().disabled(busy)
+                            .when(id == kind, |b| b.primary())
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Some(cfg) = &mut v.transfer_draft {
+                                    cfg.proxy = match id { 1 => ProxyMode::System,
+                                        2 => ProxyMode::Manual(String::new()), _ => ProxyMode::Direct };
+                                }
+                                cx.notify();
+                            }))
+                    })
+                )))
+                .when(kind == 2, |el| el.child(quiet_input(&self.transfer_proxy, "代理地址", busy, window, cx)))
+                .child(Switch::new("ftp-passive").label("FTP 被动模式").checked(cfg.ftp_passive)
+                    .disabled(busy)
+                    .on_change(cx.listener(|v, yes, _, cx| {
+                        if let Some(cfg) = &mut v.transfer_draft { cfg.ftp_passive = *yes; }
+                        cx.notify();
+                    })))
+                .child(hint("总限速即时生效；代理和连接数用于之后启动的任务。FTP 仅接受直连，不会绕过所选代理。", cx))
+                .child(Button::new("save-transfers").primary().small().label("应用传输设置")
+                    .disabled(busy).on_click(cx.listener(|v, _, w, cx| v.save_transfer_form(w, cx))));
+        } else if !self.transfer_busy {
+            controls = controls.child(
+                Button::new("reload-transfers")
+                    .small()
+                    .label("重新读取传输设置")
+                    .on_click(cx.listener(|v, _, w, cx| v.run_transfer_settings(None, w, cx))),
+            );
+        }
+        controls.when(!self.transfer_note.is_empty(), |el| {
+            el.child(hint(self.transfer_note.clone(), cx))
+        })
+    }
+
     pub(super) fn settings_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let dark = cx.theme().is_dark();
         let fields = col()
             .gap_5()
             .child(self.dir_field(window, cx))
             .child(hint(
-                "仅在原生端新建任务时预填此目录。留空时按下载核心的分类规则保存。",
+                if self.mode == Mode::Owned {
+                    "独立目录和设置不会改动已安装 MDM 的资料。"
+                } else {
+                    "仅在原生端新建任务时预填此目录。留空时按下载核心的分类规则保存。"
+                },
                 cx,
             ))
+            .when(self.mode == Mode::Owned, |el| el
+                .child(group("下载核心 · 传输", self.transfers_form(window, cx)))
+                .child(group("媒体组件准备", self.media_tools_form(cx))))
             .child(group(
                 "版本与更新",
                 col()
@@ -180,14 +239,16 @@ impl Dashboard {
                         Switch::new("update-auto")
                             .label("自动更新")
                             .checked(self.draft_auto_update)
-                            .disabled(self.submitting)
+                            .disabled(self.submitting || (cfg!(feature = "standalone") && !self.uses_owned_update_channel()))
                             .on_change(cx.listener(|view, enabled, _, cx| {
                                 view.draft_auto_update = *enabled;
                                 cx.notify();
                             })),
                     )
                     .child(hint(
-                        if !updater::is_supported() {
+                        if self.mode == Mode::Owned || cfg!(feature = "standalone") {
+                            "独立版开发构建不使用旧版预览更新通道。"
+                        } else if !self.updates_supported() {
                             "自动更新目前仅支持 Windows x64 预览版。"
                         } else if self.mode == Mode::Offline {
                             "离线模式不会访问网络；自动更新会在模拟或连接模式中生效。"
@@ -208,7 +269,7 @@ impl Dashboard {
                                     .label(self.update_action_label())
                                     .small()
                                     .disabled(
-                                        !updater::is_supported()
+                                        !self.updates_supported()
                                             || self.update.is_busy()
                                             || self.mode == Mode::Offline,
                                     )
@@ -281,11 +342,21 @@ impl Dashboard {
             .when(self.mode != Mode::Live, |el| {
                 el.child(group(
                     "浏览器接管",
-                    hint("模拟模式不会读取本机扩展联络记录。", cx),
+                    hint(if self.mode == Mode::Owned {
+                        if cfg!(feature = "edge-handoff") {
+                            "可以启用浮槎独立 Edge 扩展，按右键明确发送链接。不替换原有扩展。"
+                        } else { "独立浏览器接管尚未接通，不会改动原有扩展。" }
+                    } else {
+                        "模拟或离线模式不会读取本机扩展联络记录。"
+                    }, cx),
                 ))
             })
             .child(hint(
-                "浮槎原生端不会启动或重启下载核心，也不会更改 MDM 设置。",
+                if self.mode == Mode::Owned {
+                    "传输设置只由浮槎自己的内置核心读取。"
+                } else {
+                    "浮槎原生端不会启动或重启外部下载核心，也不会更改 MDM 设置。"
+                },
                 cx,
             ));
         let actions = row()
@@ -299,6 +370,7 @@ impl Dashboard {
                 marine_primary(Button::new("prefs-save"), !self.closing, cx)
                     .debug_selector(|| "prefs-save".into())
                     .label("保存偏好")
+                    .disabled(self.submitting)
                     .on_click(cx.listener(|v, _, _, cx| v.save(cx))),
             );
         panel(
@@ -393,7 +465,46 @@ impl Dashboard {
                         }),
                 ),
             ))
+            .when(self.mode == Mode::Owned, |el| {
+                el.child(
+                    Button::new("open-torrent")
+                        .small()
+                        .label("打开 BT 任务（种子 / 磁链）")
+                        .disabled(self.submitting || self.closing)
+                        .on_click(cx.listener(|v, _, w, cx| v.open_torrent(w, cx))),
+                )
+                .child(
+                    Button::new("open-public-media")
+                        .small()
+                        .label("添加公开视频 / 图库")
+                        .disabled(self.submitting || self.closing || !cfg!(windows))
+                        .on_click(cx.listener(|v, _, w, cx| v.open_panel(Page::Media, w, cx))),
+                )
+            })
             .when_some(self.issue, |el, issue| el.child(hint(issue.guidance(), cx)));
+        #[cfg(feature = "edge-handoff")]
+        let fields = fields.when(self.mode == Mode::Owned, |el| {
+            let actions = row()
+                .gap_2()
+                .child(
+                    Button::new("load-edge-link")
+                        .small()
+                        .label("从 Edge 读取")
+                        .disabled(self.edge_loading || self.submitting)
+                        .on_click(cx.listener(|v, _, w, cx| v.load_edge_offer(w, cx))),
+                )
+                .when(self.edge_offer.is_some(), |r| {
+                    r.child(
+                        Button::new("discard-edge-link")
+                            .small()
+                            .ghost()
+                            .label("忽略这条")
+                            .disabled(self.edge_loading || self.submitting)
+                            .on_click(cx.listener(|v, _, w, cx| v.discard_edge_offer(w, cx))),
+                    )
+                });
+            el.child(group("Edge 明确交接", actions))
+        });
         let buttons = row().gap_2().child(self.back(cx)).child(
             marine_primary(Button::new("submit"), self.ready(), cx)
                 .debug_selector(|| "submit".to_string())
@@ -409,7 +520,11 @@ impl Dashboard {
         );
         panel(
             "添加下载",
-            "支持 HTTP、HTTPS、FTP 和磁力链接。",
+            if self.mode == Mode::Owned {
+                "支持 HTTP、HTTPS、FTP；种子或磁链请打开 BT 任务面板。"
+            } else {
+                "支持 HTTP、HTTPS、FTP 和磁力链接。"
+            },
             fields,
             buttons,
             &self.status,
@@ -505,10 +620,16 @@ impl Dashboard {
 
     pub(super) fn connection(&self, cx: &mut Context<Self>) -> Div {
         let offline = self.mode == Mode::Offline;
+        let owned = self.mode == Mode::Owned;
         let (title, message) = if offline {
             ("尚未连接下载核心", "这是离线预览，不会访问任何本机核心。")
         } else if let Some(issue) = self.issue {
             (issue.title(), issue.guidance())
+        } else if owned {
+            (
+                "正在启动浮槎内置核心…",
+                "只连接同目录的浮槎核心，不会查找旧 MDM。",
+            )
         } else {
             (
                 "正在连接本机 MDM…",
@@ -553,7 +674,7 @@ impl Dashboard {
                         .pt_4()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .child(self.edge_summary(cx))
+                        .when(!owned, |col| col.child(self.edge_summary(cx)))
                         .child(
                             row()
                                 .gap_3()
@@ -565,7 +686,14 @@ impl Dashboard {
                                         .disabled(self.polling)
                                         .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
                                 )
-                                .child(hint("也会自动重试连接", cx)),
+                                .child(hint(
+                                    if owned {
+                                        "进程退出后请重启浮槎"
+                                    } else {
+                                        "也会自动重试连接"
+                                    },
+                                    cx,
+                                )),
                         ),
                 )
             });

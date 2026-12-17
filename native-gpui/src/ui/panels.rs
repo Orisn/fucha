@@ -89,6 +89,9 @@ impl Dashboard {
             };
             preview_theme(mode, window, cx);
         }
+        if matches!(self.page, Page::Torrent) && self.torrent_magnet_pending {
+            self.cancel_torrent_magnet(cx);
+        }
         self.status.clear();
         self.close_panel(cx);
     }
@@ -97,6 +100,11 @@ impl Dashboard {
         let (title, body) = match &self.page {
             Page::List => unreachable!("panel is only mounted for a form or confirmation"),
             Page::Add => ("添加下载", self.add_form(window, cx)),
+            Page::Torrent => ("添加 BT 任务", self.torrent_form(window, cx)),
+            Page::Media => ("添加公开媒体", self.media_job_form(window, cx)),
+            Page::Rss => ("RSS 订阅", self.rss_form(window, cx)),
+            Page::Archive(id, file) => ("解压到新目录", self.archive_panel(*id, file, cx)),
+            Page::QueueOrder(name) => ("队列编排", self.queue_order_panel(name, window, cx)),
             Page::Settings => ("设置", self.settings_form(window, cx)),
             Page::Confirm {
                 action,
