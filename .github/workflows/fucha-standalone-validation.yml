@@ -1,5 +1,6 @@
-# Deliberately inactive. Reviewing/placing this under .github/workflows is a separate authorized step.
-name: Fucha standalone Windows two-gate acceptance
+# INERT REVIEW ARTIFACT. Not registered; replace the scoped branch's single acceptance
+# workflow with this exact content only for a separately approved cheap disposable probe.
+name: Fucha standalone Windows kernel-policy preflight only
 on:
   push:
     branches: [fucha-standalone-verify]
@@ -8,32 +9,24 @@ concurrency:
   group: fucha-standalone-two-gate-verify
   cancel-in-progress: false
 jobs:
-  windows:
+  windows-policy-only:
     if: github.repository == 'Orisn/fucha' && github.ref == 'refs/heads/fucha-standalone-verify'
     runs-on: windows-2025
-    timeout-minutes: 85
+    timeout-minutes: 8
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Install reviewed Rust toolchain
-        shell: pwsh
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --target x86_64-pc-windows-msvc
-      - name: Gate 1 — real Core, isolated HTTP and restart/resume
+      - name: Cheap Windows kernel rule readback and local control probes
         if: runner.environment == 'github-hosted'
         shell: pwsh
-        run: ./native-gpui/tools/verify-owned-windows.ps1 -TransferOnly -Output (Join-Path $env:RUNNER_TEMP 'fucha-standalone-proof')
-      - name: Gate 2 — installed A/B update, rollback, shortcut selection and uninstall
-        if: runner.environment == 'github-hosted'
-        shell: pwsh
-        run: ./native-gpui/tools/rehearse-standalone-windows.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-standalone-proof')
-      - name: Upload proof texts only (no executable, no Release)
-        if: always()
+        run: ./native-gpui/tools/verify-owned-wfp-preflight.ps1 -Output (Join-Path $env:RUNNER_TEMP 'fucha-wfp-preflight')
+      - name: Cheap policy evidence only, no executables
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: fucha-standalone-two-gate-proof
-          path: ${{ runner.temp }}/fucha-standalone-proof/*.txt
-          if-no-files-found: ignore
+          name: fucha-windows-kernel-preflight-only
+          path: ${{ runner.temp }}/fucha-wfp-preflight/preflight.json
+          if-no-files-found: error
           retention-days: 3
