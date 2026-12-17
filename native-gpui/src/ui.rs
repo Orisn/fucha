@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::{
     App, Div, Entity, FocusHandle, Focusable as _, FontWeight, PathPromptOptions, ScrollStrategy,
-    UniformListScrollHandle, Window, div, prelude::*, px, relative, rgb, svg, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode,

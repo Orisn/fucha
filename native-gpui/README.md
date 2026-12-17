@@ -53,3 +53,13 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 浮槎保留 Windows 的原生标题栏、系统按钮、拖动、缩放和系统菜单。Windows 11 支持时，活动窗口的标题栏和应用颜色相呼应；高对比度、非活动窗口、系统与应用主题不同或不支持颜色设置时，继续使用系统配色。标题栏本身没有改写，也未把最小窗口宽度改成窄分屏尺寸。
 
 列表把暂停、继续和重试留在每行，定位文件、移除记录和删除文件收在「更多操作」。按 Tab 可到达菜单按钮，Enter 打开，方向键选中；移除和删除仍需确认。添加面板可用键盘选择分类。
+
+### GPUI Kit 组件规范
+
+保留固定的 GPUI 0.3.0、GPUI Component 1.0.0 和 Kit Assets 1.0.0。直接使用已在锁文件中的 GPUI Base 1.0.0，不引入新版本或新的渲染后端。
+
+- 设置里的「减少动态效果」用 GPUI Kit 开关，带中文标签、键盘焦点；Tab 聚焦，空格切换，点「保存」才应用。
+- 下载行使用 GPUI Base 的进度角色、轨道和填充，轨道跟随主题。总量未知不向辅助技术假报 0%，原有字节数与百分比保留。不在每一次下载快照上播放进度过渡。
+- 船标、虚拟列表、菜单与焦点顺序、原生窗口标题栏及下载核心不变。
+
+参考：[GPUI Kit 1.0 文档](https://gpui-kit.com/docs/) · [Switch](https://github.com/longbridge/gpui-kit/blob/v1.0.0/crates/component/src/switch.rs) · [Base Progress](https://github.com/longbridge/gpui-kit/blob/v1.0.0/crates/base/src/progress.rs)。

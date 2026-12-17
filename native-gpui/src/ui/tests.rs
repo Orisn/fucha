@@ -208,8 +208,43 @@ fn escape_restores_list_query_and_focus_without_recreating_it(cx: &mut TestAppCo
 fn reduced_motion_can_be_saved_and_identical_snapshots_are_quiet(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx, Mode::Demo);
     cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.simulate_accessibility_activation();
     click(cx, "settings");
-    click(cx, "motion-true");
+    let focused = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let tree: serde_json::Value =
+                serde_json::from_str(&w.debug_a11y_tree_json().unwrap()).unwrap();
+            tree["gpui_focus"]
+                .as_str()
+                .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == "减少动态效果")
+        })
+    };
+    for _ in 0..18 {
+        if focused(cx) {
+            break;
+        }
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+    }
+    assert!(focused(cx), "Kit switch is labelled and reached by Tab");
+    let keystroke =
+        cx.update(|_, cx| gpui::Keystroke::parse_with_os("space", cx.platform_info().os).unwrap());
+    // Kit synthesizes clicks from matching platform down/up events, not key bindings.
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.draft_reduce_motion, "Space activates the Kit switch");
+        assert!(
+            !v.prefs.reduced_motion,
+            "draft is not persisted before Save"
+        );
+    });
     click(cx, "prefs-save");
     assert!(cx.debug_bounds("panel-surface").is_none());
     view.update_in(cx, |v, _, _| {
@@ -272,6 +307,44 @@ fn categories_can_be_selected_by_keyboard_inside_the_panel(cx: &mut TestAppConte
         assert_eq!(v.category.as_deref(), Some("Documents"))
     });
     assert!(cx.debug_bounds("panel-surface").is_some());
+}
+
+#[gpui::test]
+fn kit_progress_projects_real_value_and_unknown_total(cx: &mut TestAppContext) {
+    use gpui::{
+        Element as _, RenderOnce as _,
+        accesskit::{Node, Role},
+    };
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        init(cx);
+    });
+    let w = cx.add_empty_window();
+    w.update(|window, cx| {
+        let mut task = demo::fixture().downloads.remove(0);
+        task.status = Status::Downloading;
+        task.downloaded = 250;
+        task.size = Some(1_000);
+        let check = |task: &Download, window: &mut Window, cx: &mut App| {
+            let progress = super::dashboard::download_progress(task, rgb(0x285c94).into(), cx);
+            let mut node = Node::new(Role::ProgressIndicator);
+            progress
+                .render(window, cx)
+                .into_element()
+                .write_a11y_info(&mut node);
+            node
+        };
+        let known = check(&task, window, cx);
+        assert_eq!(
+            known.label(),
+            Some(format!("{} 下载进度", task.file).as_str())
+        );
+        assert_eq!(known.numeric_value(), Some(25.));
+        assert_eq!(known.min_numeric_value(), Some(0.));
+        assert_eq!(known.max_numeric_value(), Some(100.));
+        task.size = None;
+        assert_eq!(check(&task, window, cx).numeric_value(), None);
+    });
 }
 
 #[gpui::test]

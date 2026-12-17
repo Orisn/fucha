@@ -1,6 +1,38 @@
 use super::*;
-use gpui::Anchor;
+use gpui::{Anchor, Hsla, relative};
+use gpui_base::{LogicalStyledExt, Progress, ProgressIndicator, ProgressTrack};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+
+/// Kit's accessible progress parts with a fixed-width, non-animated fill: periodic
+/// snapshots update the same row rather than creating transition state per download.
+pub(super) fn download_progress(task: &Download, tint: Hsla, cx: &App) -> Progress {
+    let progress = task.progress();
+    let fraction = progress.unwrap_or(0.);
+    Progress::new(("download-progress", task.id))
+        .accessibility_label(format!("{} 下载进度", task.file))
+        .value(fraction * 100.)
+        .indeterminate(progress.is_none())
+        .relative()
+        .w_full()
+        .h(px(4.))
+        .child(
+            ProgressTrack::new()
+                .absolute()
+                .size_full()
+                .rounded_full()
+                .bg(cx.theme().tokens.progress_bar.opacity(0.16)),
+        )
+        .child(
+            ProgressIndicator::new()
+                .absolute()
+                .top_0()
+                .inset_s(px(0.), cx)
+                .h_full()
+                .rounded_full()
+                .w(relative(fraction))
+                .bg(tint),
+        )
+}
 
 pub(super) fn brand(cx: &App) -> Div {
     // Original BrandMark paths, rendered as two independent GPUI masks.
@@ -626,15 +658,7 @@ impl Dashboard {
                 col()
                     .gap_2()
                     .w(px(153.))
-                    .child(
-                        row().h(px(4.)).rounded_full().bg(cx.theme().muted).child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .w(relative(progress.unwrap_or(0.)))
-                                .bg(tint),
-                        ),
-                    )
+                    .child(download_progress(d, tint.into(), cx))
                     .child(hint(reading, cx).truncate()),
             )
             .child(

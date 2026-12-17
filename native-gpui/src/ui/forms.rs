@@ -1,5 +1,6 @@
 use super::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::switch::Switch;
 
 fn panel(
     title: &'static str,
@@ -149,22 +150,14 @@ impl Dashboard {
                 col()
                     .gap_2()
                     .child(
-                        row().gap_2().children(
-                            [(false, "柔和过渡"), (true, "减少动态效果")]
-                                .into_iter()
-                                .map(|(reduce, label)| {
-                                    Button::new(label)
-                                        .label(label)
-                                        .small()
-                                        .toggled(self.draft_reduce_motion == reduce)
-                                        .debug_selector(move || format!("motion-{reduce}"))
-                                        .when(self.draft_reduce_motion == reduce, |el| el.primary())
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.draft_reduce_motion = reduce;
-                                            cx.notify();
-                                        }))
-                                }),
-                        ),
+                        Switch::new("motion-toggle")
+                            .label("减少动态效果")
+                            .checked(self.draft_reduce_motion)
+                            .disabled(self.submitting)
+                            .on_change(cx.listener(|view, checked, _, cx| {
+                                view.draft_reduce_motion = *checked;
+                                cx.notify();
+                            })),
                     )
                     .child(hint("减少动态效果时，面板即时打开和关闭。", cx)),
             ))

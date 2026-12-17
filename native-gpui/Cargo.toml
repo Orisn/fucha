@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+gpui-base = { version = "=1.0.0", default-features = false }
 gpui-component = "=1.0.0"
 gpui-kit-assets = "=1.0.0"
 serde = { version = "1", features = ["derive"] }
