@@ -60,7 +60,7 @@ pub enum Msg {
     /// A command from the browser extension or the CLI: one that asks for
     /// an answer waits for one; a plain add or `/exit` was answered "ok" by
     /// the IPC server when it arrived.
-    Incoming(ipc::Incoming),
+    Incoming(Box<ipc::Incoming>),
     Shutdown {
         done: SyncSender<()>,
     },
@@ -219,7 +219,7 @@ impl Pump {
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Incoming(incoming) => {
-                self.incoming(incoming);
+                self.incoming(*incoming);
                 true
             }
             Msg::Call { call, reply } => {

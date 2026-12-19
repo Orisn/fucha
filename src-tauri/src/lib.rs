@@ -56,7 +56,7 @@ pub fn run() {
                 .name("fucha-ipc".into())
                 .spawn(move || {
                     while let Ok(incoming) = ipc_rx.recv() {
-                        if forward.send(Msg::Incoming(incoming)).is_err() {
+                        if forward.send(Msg::Incoming(Box::new(incoming))).is_err() {
                             break;
                         }
                     }
