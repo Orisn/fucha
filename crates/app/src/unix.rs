@@ -2222,8 +2222,7 @@ mod host_copy_tests {
         assert_eq!(left.len(), 2, "{left:?}");
     }
 
-    /// #253: a browser still runs the old copy (writing over a running program fails with "Text
-    /// file busy"): the new one replaces it all the same, and the old one keeps running.
+    /// #253: replace the helper atomically while a browser still runs the old copy.
     #[test]
     fn the_helper_is_replaced_while_a_browser_runs_it() {
         let t = tempfile::tempdir().unwrap();
@@ -2232,15 +2231,19 @@ mod host_copy_tests {
         // A real program (a script would run as the shell, its file only read).
         let old = dir.join(HOST);
         std::fs::copy("/bin/sleep", &old).unwrap();
+        // Keep the original inode alive. Some kernels allow writes to running
+        // executables, so a destructive write is not a portable test for replacement.
+        use std::os::unix::fs::MetadataExt;
+        let original = std::fs::File::open(&old).unwrap();
         let mut running = std::process::Command::new(&old).arg("30").spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(
-            std::fs::write(&old, b"x").is_err() || cfg!(target_os = "macos"),
-            "Linux refuses to write over a running program"
-        );
         let from = program(t.path(), "new-host", "echo two");
         let copy = install_host_copy(&from, &dir, Path::new("/x.AppImage")).unwrap();
         assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&from).unwrap());
+        assert_ne!(
+            original.metadata().unwrap().ino(),
+            std::fs::metadata(&copy).unwrap().ino(),
+            "the installer must replace the file, not overwrite the running image"
+        );
         assert!(
             running.try_wait().unwrap().is_none(),
             "the old copy still runs"
