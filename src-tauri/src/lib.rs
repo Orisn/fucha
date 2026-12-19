@@ -105,7 +105,7 @@ pub fn run() {
 async fn mdm_call(state: tauri::State<'_, AppState>, payload: Value) -> Result<Value, String> {
     let cmd: mdm_ipc::Command =
         serde_json::from_value(payload).map_err(|error| format!("无法解析请求：{error}"))?;
-    state.host.ask(Call::Mdm(cmd)).await
+    state.host.ask(Call::Mdm(Box::new(cmd))).await
 }
 
 #[tauri::command]

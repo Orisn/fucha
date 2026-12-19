@@ -195,7 +195,7 @@ impl Default for ListState {
     }
 }
 
-/// The part of the column state that is saved with the download list.
+// The part of the column state that is saved with the download list.
 // Layout lives in mdm-core (`crate::layout`); the list re-exports it above.
 
 impl ListState {

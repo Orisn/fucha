@@ -39,7 +39,10 @@ pub(crate) fn directory(path: &Path) -> io::Result<()> {
     }
 }
 fn create(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     let mut d = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let d = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

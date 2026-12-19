@@ -42,7 +42,7 @@ type Answer = Result<Value, ipc::api::ErrorAnswer>;
 /// Work the webview asks the core thread for.
 pub enum Call {
     /// An automation-API request, in the same shape as the command channel's.
-    Mdm(ipc::Command),
+    Mdm(Box<ipc::Command>),
     SettingsRead,
     SettingsWrite {
         mode: String,
@@ -356,10 +356,10 @@ impl Pump {
         if cmd.start_queue {
             self.start_queue(0);
         }
-        if cmd.url.is_some() {
-            if let Err(error) = self.add(cmd) {
-                self.notice(json!({ "kind": "add-failed", "error": error }));
-            }
+        if cmd.url.is_some()
+            && let Err(error) = self.add(cmd)
+        {
+            self.notice(json!({ "kind": "add-failed", "error": error }));
         }
     }
 
