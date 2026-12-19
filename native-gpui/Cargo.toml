@@ -13,6 +13,7 @@ default-run = "fucha-gpui"
 # Independent distribution, developer and acceptance builds. GPUI preview still uses its old channel.
 [features]
 standalone = []
+standalone-rehearsal = ["standalone-distribution"]
 standalone-distribution = ["standalone"]
 edge-handoff = ["standalone"]
 

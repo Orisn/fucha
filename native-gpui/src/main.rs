@@ -17,6 +17,8 @@ mod settings;
 #[cfg(feature = "standalone-distribution")]
 mod standalone_distribution;
 mod ui;
+#[cfg(feature = "standalone-rehearsal")]
+mod update_rehearsal;
 mod updater;
 
 use gpui::{Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
@@ -41,6 +43,15 @@ fn main() {
     };
     #[cfg(feature = "standalone-distribution")]
     let (args, _standalone_instance) = args_and_guard;
+    #[cfg(feature = "standalone-rehearsal")]
+    let (args, rehearsal) = {
+        let mut args = args;
+        let run = update_rehearsal::enter(&mut args).unwrap_or_else(|hint| {
+            eprintln!("{hint}");
+            std::process::exit(2);
+        });
+        (args, run)
+    };
     let mode = Mode::parse(&args).unwrap_or_else(|hint| {
         eprintln!("{hint}");
         std::process::exit(2);
@@ -98,6 +109,10 @@ fn main() {
                 move |window, cx| {
                     window.set_window_title("浮槎  ·  The Star Raft");
                     let view = cx.new(|cx| Dashboard::new(mode, prefs, notice, window, cx));
+                    #[cfg(feature = "standalone-rehearsal")]
+                    if rehearsal {
+                        view.update(cx, |view, cx| view.begin_update_rehearsal(cx));
+                    }
                     cx.activate(true);
                     cx.new(|cx| Root::new(view, window, cx))
                 },

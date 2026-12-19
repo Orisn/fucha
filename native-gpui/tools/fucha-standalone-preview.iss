@@ -10,11 +10,20 @@
 #ifndef SetupOutput
   #error SetupOutput is required
 #endif
+#ifdef Rehearsal
+  #define ProductName "Fucha Standalone Rehearsal"
+  #define ProductStem "Fucha-Standalone-Rehearsal"
+#else
   #define ProductName "Fucha Standalone Preview"
   #define ProductStem "Fucha-Standalone-Preview"
+#endif
 
 [Setup]
+#ifdef Rehearsal
+AppId={{9E1F891C-1A0B-4598-85E3-FA01B08A18CE}
+#else
 AppId={{93288535-BED9-49AB-B359-6A9B9B9FA6A6}
+#endif
 AppName={#ProductName}
 AppVersion={#PreviewVersion}
 AppPublisher=Fucha contributors

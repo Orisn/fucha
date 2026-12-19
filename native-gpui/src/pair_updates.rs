@@ -10,7 +10,11 @@ use std::{
 };
 use tempfile::{Builder, NamedTempFile};
 
-pub const TRACK: &str = "release";
+pub const TRACK: &str = if cfg!(feature = "standalone-rehearsal") {
+    "rehearsal"
+} else {
+    "release"
+};
 pub const TAG_PREFIX: &str = "gpui-standalone-preview-";
 pub const ASSET_PREFIX: &str = "Fucha-Standalone-Preview-";
 pub const GUI: &str = "fucha-gpui.exe";

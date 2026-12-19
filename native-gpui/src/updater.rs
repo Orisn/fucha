@@ -175,6 +175,9 @@ fn check_from_url(
 
 #[cfg(feature = "standalone-distribution")]
 pub fn check_standalone() -> Result<Option<Release>, String> {
+    if cfg!(feature = "standalone-rehearsal") {
+        return Err("验证构建不访问 GitHub 更新接口".into());
+    }
     if !is_supported() {
         return Err("独立版自动更新仅支持 Windows x64".into());
     }
@@ -292,7 +295,8 @@ fn standalone_client(timeout: Duration) -> Result<reqwest::blocking::Client, Str
 #[cfg(feature = "standalone-distribution")]
 pub fn stage_standalone(release: &Release) -> Result<PathBuf, String> {
     use crate::pair_updates::{asset_name, release_version};
-    if !is_supported()
+    if cfg!(feature = "standalone-rehearsal")
+        || !is_supported()
         || release_version(&release.tag).as_ref() != Some(&release.version)
         || release.version <= crate::standalone_distribution::version()?
         || release.asset_name != asset_name(&release.version)

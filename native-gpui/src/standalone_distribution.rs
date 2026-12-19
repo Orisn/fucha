@@ -54,6 +54,14 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
     if args.as_slice() == [VERIFY] {
         return Ok(Startup::AlreadyForwarded);
     }
+    #[cfg(feature = "standalone-rehearsal")]
+    if args.as_slice() == [PROBE, crate::update_rehearsal::PROBE_REJECT] {
+        crate::update_rehearsal::candidate_action(
+            &_expected_pair,
+            crate::update_rehearsal::PROBE_REJECT,
+        )?;
+        return Err("rehearsal candidate deliberately refused after real Core probe".into());
+    }
     if args.as_slice() == [PROBE] {
         if run_probe_window() {
             return Ok(Startup::AlreadyForwarded);
@@ -61,7 +69,11 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
         return Err("新版界面未成功打开".into());
     }
 
-    let deferred = args.as_slice() == [DEFERRED];
+    #[cfg(feature = "standalone-rehearsal")]
+    let early_exit = args.as_slice() == [DEFERRED, crate::update_rehearsal::EXIT_EARLY];
+    #[cfg(not(feature = "standalone-rehearsal"))]
+    let early_exit = false;
+    let deferred = args.as_slice() == [DEFERRED] || early_exit;
     if deferred {
         args.clear();
     }
@@ -88,6 +100,17 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
     loop {
         match pairs::lock_file(&guard_path) {
             Ok(guard) => {
+                #[cfg(feature = "standalone-rehearsal")]
+                if early_exit {
+                    crate::update_rehearsal::candidate_action(
+                        &_expected_pair,
+                        crate::update_rehearsal::EXIT_EARLY,
+                    )?;
+                    return Err(
+                        "rehearsal candidate deliberately stopped before ordinary Core handshake"
+                            .into(),
+                    );
+                }
                 return Ok(Startup::Primary(guard));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
@@ -155,6 +178,8 @@ pub fn activate(staged: &Path, release: &Release, owned: &Owned) -> Result<(), S
             Owned::validate_sibling_for_update(&candidate.gui(), &candidate.manifest.source)?;
             let mut command = start_command(&candidate.gui());
             command.arg(PROBE);
+            #[cfg(feature = "standalone-rehearsal")]
+            crate::update_rehearsal::prepare_probe(&mut command);
             wait_probe(command.spawn()?)
         },
         |candidate| {
@@ -163,6 +188,8 @@ pub fn activate(staged: &Path, release: &Release, owned: &Owned) -> Result<(), S
             // guessing whether the previous process has closed or completed a write.
             let mut command = start_command(&candidate.gui());
             command.arg(DEFERRED);
+            #[cfg(feature = "standalone-rehearsal")]
+            crate::update_rehearsal::prepare_launch(&mut command);
             command.spawn().map(|_| ())
         },
     );

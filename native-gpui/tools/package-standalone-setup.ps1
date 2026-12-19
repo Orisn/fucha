@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Output,
-    [Parameter(Mandatory)] [string] $Version
+    [Parameter(Mandatory)] [string] $Version,
+    [switch] $Rehearsal
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -21,8 +22,9 @@ if ((Test-Path -LiteralPath $profile) -or (Test-Path -LiteralPath $config) -or
 if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
     throw "Unsupported setup version: $Version"
 }
-$variant = 'Preview'
-$track = 'release'
+if ($Rehearsal -and $Version -ne '0.2.0-preview.1') { throw 'The rehearsal installer always contains fixed A.' }
+$variant = if ($Rehearsal) { 'Rehearsal' } else { 'Preview' }
+$track = if ($Rehearsal) { 'rehearsal' } else { 'release' }
 $product = "Fucha Standalone $variant"
 $dist = (Resolve-Path -LiteralPath $Output).Path
 $zipName = "Fucha-Standalone-$variant-$Version-windows-x64.zip"
@@ -42,7 +44,7 @@ if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
     $iscc = (Get-Command ISCC.exe -CommandType Application -ErrorAction Stop).Path
 }
 
-$appId = '93288535-BED9-49AB-B359-6A9B9B9FA6A6'
+$appId = if ($Rehearsal) { '9E1F891C-1A0B-4598-85E3-FA01B08A18CE' } else { '93288535-BED9-49AB-B359-6A9B9B9FA6A6' }
 $uninstallLeaf = "Software\Microsoft\Windows\CurrentVersion\Uninstall\{$appId}_is1"
 $userKey = "HKCU:\$uninstallLeaf"
 $machineKey = "HKLM:\$uninstallLeaf"
@@ -114,11 +116,12 @@ try {
         }
     }
     $pair = Get-Content -LiteralPath (Join-Path $payload 'fucha-standalone-pair.json') -Raw | ConvertFrom-Json
-    if ($pair.track -cne $track -or $pair.version -cne $Version) { throw 'Packaged preview does not match requested version or channel.' }
+    if ($pair.track -cne $track -or $pair.version -cne $Version) { throw 'Do not mix production and rehearsal payloads.' }
     Invoke-VerifiedProcess (Join-Path $payload 'fucha-gpui.exe') @('--fucha-verify-standalone-pair')
     # This uses the preinstalled Windows runner Inno compiler; no installer
     # engine is downloaded at runtime and no signing is claimed.
     $defines = @("/DPreviewVersion=$Version", "/DPayloadDir=$payload", "/DSetupOutput=$dist")
+    if ($Rehearsal) { $defines += '/DRehearsal=yes' }
     & $iscc @defines (Join-Path $PSScriptRoot 'fucha-standalone-preview.iss')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setup -PathType Leaf)) {
         throw 'Inno Setup could not make the Windows installer'

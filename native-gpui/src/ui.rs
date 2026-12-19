@@ -891,7 +891,10 @@ impl Dashboard {
     }
 
     fn auto_update_active(&self) -> bool {
-        self.updates_supported() && self.mode != Mode::Offline && self.prefs.auto_update
+        !cfg!(feature = "standalone-rehearsal")
+            && self.updates_supported()
+            && self.mode != Mode::Offline
+            && self.prefs.auto_update
     }
 
     fn maybe_auto_check(&mut self, cx: &mut Context<Self>) {
@@ -905,6 +908,51 @@ impl Dashboard {
             return;
         }
         self.start_update_check(true, cx);
+    }
+
+    #[cfg(feature = "standalone-rehearsal")]
+    pub(super) fn begin_update_rehearsal(&mut self, cx: &mut Context<Self>) {
+        use crate::update_rehearsal as lab;
+        cx.spawn(async move |weak, cx| {
+            let mut ready = false;
+            // Do not stage an update until the installed A GUI is using its real owned Core.
+            for _ in 0..100 {
+                match weak.update(cx, |view, _| {
+                    view.endpoint.is_some() && view.issue.is_none()
+                }) {
+                    Ok(true) => {
+                        ready = true;
+                        break;
+                    }
+                    Ok(false) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await
+                    }
+                    Err(_) => return,
+                }
+            }
+            if !ready {
+                let _ = lab::record(lab::Marker::TimedOut);
+                return;
+            }
+            let stage = cx.background_executor().spawn(async { lab::stage() }).await;
+            let _ = weak.update(cx, |view, cx| match stage {
+                Ok((path, release)) => {
+                    if lab::record(lab::Marker::StageReady).is_err() {
+                        return;
+                    }
+                    view.update = UpdateState::Staged(release.clone(), path.clone());
+                    view.apply_staged_update(release, path, cx);
+                }
+                Err(error) => {
+                    view.update = UpdateState::Error(error);
+                    let _ = lab::record(lab::Marker::StageRejected);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_update_check(&mut self, automatic: bool, cx: &mut Context<Self>) {
@@ -1000,6 +1048,15 @@ impl Dashboard {
                 view.applying_update
                     .store(false, std::sync::atomic::Ordering::Release);
                 view.submitting = false;
+                #[cfg(feature = "standalone-rehearsal")]
+                if crate::update_rehearsal::active() {
+                    use crate::update_rehearsal::{Marker, record};
+                    let _ = record(if result.is_ok() {
+                        Marker::RestartRequested
+                    } else {
+                        Marker::ActivationRejected
+                    });
+                }
                 match result {
                     Ok(()) => {
                         view.status = "新版已验证，正在重启".into();
