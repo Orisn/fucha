@@ -2235,7 +2235,14 @@ mod host_copy_tests {
         // executables, so a destructive write is not a portable test for replacement.
         use std::os::unix::fs::MetadataExt;
         let original = std::fs::File::open(&old).unwrap();
-        let mut running = std::process::Command::new(&old).arg("30").spawn().unwrap();
+        // Ubuntu may provide /bin/sleep as a multicall coreutils binary.
+        // Select its sleep applet even though the copy has the browser host name.
+        use std::os::unix::process::CommandExt;
+        let mut running = std::process::Command::new(&old)
+            .arg0("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let from = program(t.path(), "new-host", "echo two");
         let copy = install_host_copy(&from, &dir, Path::new("/x.AppImage")).unwrap();
         assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&from).unwrap());
