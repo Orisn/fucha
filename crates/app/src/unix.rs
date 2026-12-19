@@ -2229,18 +2229,17 @@ mod host_copy_tests {
         let dir = t.path().join("browser-host");
         std::fs::create_dir_all(&dir).unwrap();
         // A real program (a script would run as the shell, its file only read).
+        // Ubuntu's /bin/sleep may be a uutils coreutils multicall binary that picks
+        // its applet from the name it was copied to, so under the browser host name
+        // it stops at once. A copied /bin/sh waits for commands on its stdin pipe.
         let old = dir.join(HOST);
-        std::fs::copy("/bin/sleep", &old).unwrap();
+        std::fs::copy("/bin/sh", &old).unwrap();
         // Keep the original inode alive. Some kernels allow writes to running
         // executables, so a destructive write is not a portable test for replacement.
         use std::os::unix::fs::MetadataExt;
         let original = std::fs::File::open(&old).unwrap();
-        // Ubuntu may provide /bin/sleep as a multicall coreutils binary.
-        // Select its sleep applet even though the copy has the browser host name.
-        use std::os::unix::process::CommandExt;
         let mut running = std::process::Command::new(&old)
-            .arg0("sleep")
-            .arg("30")
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let from = program(t.path(), "new-host", "echo two");
