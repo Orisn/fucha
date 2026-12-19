@@ -26,4 +26,6 @@ jobs:
           if ("$sha  $($zip.Name)" -cnotin (Get-Content dist/SHA256SUMS.txt)) { throw 'Archive hash mismatch' }
           Expand-Archive $zip -DestinationPath app
           python native-gpui/tools/test-standalone-download.py app/fucha-owned-runtime.exe 0dfafa5900f3b05da5f0e50084cb48afcf4e9715
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python native-gpui/tools/test-public-https.py app/fucha-owned-runtime.exe
           exit $LASTEXITCODE
