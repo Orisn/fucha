@@ -7,17 +7,22 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn crashy() -> PathBuf {
-    // target/<profile>/deps/e2e-… → target/<profile>/examples/crashy
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    p.pop();
-    p.push("examples");
-    p.push(if cfg!(windows) {
-        "crashy.exe"
-    } else {
-        "crashy"
-    });
-    p
+    // Cargo places test binaries in either deps/ or build/<crate>/<hash>/out/.
+    // The un-hashed example lives in the profile's examples/ in both layouts.
+    let test = std::env::current_exe().unwrap();
+    let profile = test
+        .ancestors()
+        .find(|dir| {
+            matches!(
+                dir.file_name().and_then(|s| s.to_str()),
+                Some("deps" | "build")
+            )
+        })
+        .and_then(|dir| dir.parent())
+        .expect("Cargo test binary under a profile directory");
+    profile
+        .join("examples")
+        .join(format!("crashy{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// Run crashy in `mode` and wait (up to 90 s: reading the dump's symbols takes a while in a
