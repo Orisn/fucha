@@ -1,0 +1,29 @@
+name: Verify packaged standalone download
+on:
+  push:
+    branches: [codex/standalone-transfer]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  transfer:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50524530406
+          name: standalone-windows-x64
+          path: dist
+      - name: Verify candidate identity and run real download
+        run: |
+          $zip = Get-Item dist/Fucha-Standalone-Preview-0.2.0-preview.1-windows-x64.zip
+          $sha = (Get-FileHash $zip).Hash.ToLowerInvariant()
+          if ("$sha  $($zip.Name)" -cnotin (Get-Content dist/SHA256SUMS.txt)) { throw 'Archive hash mismatch' }
+          Expand-Archive $zip -DestinationPath app
+          python native-gpui/tools/test-standalone-download.py app/fucha-owned-runtime.exe 0dfafa5900f3b05da5f0e50084cb48afcf4e9715
+          exit $LASTEXITCODE
