@@ -1,0 +1,32 @@
+name: Fucha standalone Windows candidate
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Standalone preview version
+        required: true
+        default: 0.2.0-preview.1
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+      - name: Build paired Windows executables and verify ZIP
+        run: ./native-gpui/tools/package-standalone-windows.ps1 -Output "$env:RUNNER_TEMP/dist" -Version $env:VERSION
+      - name: Install, start, close and uninstall
+        run: ./native-gpui/tools/package-standalone-setup.ps1 -Output "$env:RUNNER_TEMP/dist" -Version $env:VERSION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standalone-windows-x64
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
