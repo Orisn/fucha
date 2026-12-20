@@ -248,7 +248,7 @@ fn system_matcher() -> hyper_util::client::proxy::matcher::Matcher {
         if status != ERROR_SUCCESS || bytes < 2 {
             return None;
         }
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         // SAFETY: `buf` is sized from the previously queried byte count and owns its allocation
         // for the duration of the call; the registry write cannot exceed `bytes`.
         let status = unsafe {
