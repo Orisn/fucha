@@ -155,6 +155,7 @@ fn apply_transfers(core: &mut Core, opts: &TransferSettings) {
             3
         }
     };
+    mdm_core::settings::share_proxy(core.settings.proxy());
 }
 
 fn ftp_proxy_conflict(core: &Core, url: &Url) -> bool {

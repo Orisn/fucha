@@ -1042,4 +1042,44 @@ mod tests {
         assert!(!can_select(&preview, &[1]));
         assert!(!can_select(&preview, &[2, 2]));
     }
+    #[test]
+    fn completed_task_refuses_restart_and_remove_keeps_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let shelf = root.join("shelf");
+        let output = root.join("downloads");
+        let data = output.join("torrents").join(HASH);
+        fs::create_dir_all(&shelf).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let user_file = data.join("owned-test.bin");
+        fs::write(&user_file, b"user data").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let core = super::super::make_core(rt.handle().clone(), output.clone());
+        let mut state = State::default();
+        let mut row = row();
+        row.status = StoredStatus::Complete;
+        state.rows.push(row);
+        let mut service = Torrents {
+            state,
+            shelf,
+            output,
+            active: BTreeMap::new(),
+            lookup: Lookup::Idle,
+            lookup_id: 0,
+            last_lookup_id: 0,
+            dirty: false,
+        };
+        assert_eq!(
+            service.act(wire::TORRENT_FIRST, "start", &core),
+            Err("种子任务已完成")
+        );
+        assert!(service.active.is_empty());
+        assert_eq!(service.state.rows[0].status, StoredStatus::Complete);
+        assert_eq!(service.act(wire::TORRENT_FIRST, "remove", &core), Ok(()));
+        assert!(service.state.rows.is_empty());
+        assert_eq!(fs::read(user_file).unwrap(), b"user data");
+    }
 }

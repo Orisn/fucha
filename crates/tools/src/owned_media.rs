@@ -295,6 +295,16 @@ mod tests {
             ] {
                 assert!(!args.contains(&k));
             }
+            match kind {
+                Kind::Video => assert!(
+                    args.windows(2)
+                        .any(|a| a[0] == "--proxy" && a[1].is_empty())
+                ),
+                Kind::Gallery => assert!(
+                    args.windows(2)
+                        .any(|a| a[0] == "-o" && a[1] == "extractor.proxy-env=false")
+                ),
+            }
             assert!(
                 c.get_envs()
                     .all(|(k, _)| !k.to_string_lossy().to_ascii_lowercase().contains("proxy"))

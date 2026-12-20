@@ -1366,10 +1366,11 @@ fn client(
             builder.no_proxy().proxy(reqwest::Proxy::all(&proxy)?)
         }
         (Proxy::System, Some(None)) => builder.no_proxy(),
-        // reqwest reads the system's proxy by default.
+        // Follow the system's proxy without reqwest also reading environment overrides on
+        // Windows.
         (Proxy::System, None) => {
             proxied = net::system_proxy(url).is_some();
-            builder
+            net::with_system_proxy(builder)
         }
         (
             Proxy::Manual {
@@ -1424,7 +1425,7 @@ fn client(
                 Some(None) => builder.no_proxy(),
                 None => {
                     proxied = net::system_proxy(url).is_some();
-                    builder
+                    net::with_system_proxy(builder)
                 }
             }
         }

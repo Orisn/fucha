@@ -86,6 +86,7 @@ impl Prober {
                 &Default::default(),
                 &route,
                 "https://www.googlevideo.com/",
+                &crate::proc::proxy(),
             )
             .ok()?
             .timeout(Duration::from_secs(8))
