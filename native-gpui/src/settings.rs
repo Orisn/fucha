@@ -67,12 +67,10 @@ impl Preferences {
         prefs.save()
     }
     pub fn load_owned() -> Result<Self, String> {
-        let prefs = read_preferences(true)?;
-        Ok(Self {
-            directory: String::new(),
-            auto_update: cfg!(feature = "standalone-distribution") && prefs.auto_update,
-            ..prefs
-        })
+        let mut prefs = read_preferences(true)?;
+        crate::model::check_dir(&prefs.directory)?;
+        prefs.auto_update = cfg!(feature = "standalone-distribution") && prefs.auto_update;
+        Ok(prefs)
     }
     pub fn save_owned(&self) -> Result<(), String> {
         self.save_in(true)

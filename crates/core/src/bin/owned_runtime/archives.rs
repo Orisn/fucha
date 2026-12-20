@@ -1,6 +1,6 @@
 //! Explicit in-process extraction for completed owned file tasks. No shell/7-Zip,
 //! password prompts, network, source removal, automatic opening, or background rules.
-use super::{Core, Profile, fail, profile, task_path, wire};
+use super::{Core, Profile, fail, files, profile, wire};
 use mdm_core::model::Status;
 use mdm_extract::{Error, Format, Limits, Report, Subfolder};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ struct Work {
 }
 
 fn safe_source(downloads: &Path, name: &str, dest: &Path, size: Option<u64>) -> io::Result<u64> {
-    let p = task_path(downloads, name).ok_or(io::ErrorKind::InvalidInput)?;
+    let p = files::task_path(downloads, name).ok_or(io::ErrorKind::InvalidInput)?;
     if p != dest || p.canonicalize()? != p {
         return Err(io::ErrorKind::PermissionDenied.into());
     }

@@ -4,9 +4,9 @@ use crate::{
     demo,
     model::*,
     owned::{
-        ArchiveState, MagnetReview, MediaAdd, MediaKind, MediaTool, MediaToolsStatus,
-        OWNED_FIRST_NON_FILE, Owned, ProxyMode, QueueMove, QueuePlan, RssRule, RssState,
-        TorrentAdd, TorrentPreview, TorrentSelection, TransferSettings,
+        ArchiveState, DownloadSettings, LocationTarget, MagnetReview, MediaAdd, MediaKind,
+        MediaTool, MediaToolsStatus, OWNED_FIRST_NON_FILE, Owned, ProxyMode, QueueMove, QueuePlan,
+        RssRule, RssState, TorrentAdd, TorrentPreview, TorrentSelection, TransferSettings,
     },
     settings::Preferences,
     updater::{self, UpdateState},
@@ -186,7 +186,7 @@ impl Dashboard {
         let url = input("https://…  或 magnet:?xt=…");
         let torrent_magnet_input = input("magnet:?xt=urn:btih:…");
         let name = input("留空则自动获取文件名");
-        let directory = input("留空则使用下载核心的分类目录");
+        let directory = input("留空则使用默认下载目录");
         let transfer_connections = input("1–32");
         let transfer_queue = input("1–16");
         let transfer_speed = input("0 表示不限速");
@@ -292,7 +292,8 @@ impl Dashboard {
             arrivals: Arrivals::default(),
             next_id,
             endpoint: None,
-            owned: (mode == Mode::Owned).then(Owned::background),
+            // UI tests inject a deterministic channel and never launch the test harness as a core.
+            owned: (mode == Mode::Owned && !cfg!(test)).then(Owned::background),
             issue: None,
             status,
             polling: false,
@@ -625,6 +626,14 @@ impl Dashboard {
         .detach();
     }
 
+    fn default_directory(&self) -> String {
+        if self.mode == Mode::Owned && !self.list.default_dir.is_empty() {
+            self.list.default_dir.clone()
+        } else {
+            self.prefs.directory.clone()
+        }
+    }
+
     fn add_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(feature = "edge-handoff")]
         {
@@ -640,7 +649,7 @@ impl Dashboard {
         };
         set(&self.url, "", window, cx);
         set(&self.name, "", window, cx);
-        set(&self.directory, &self.prefs.directory, window, cx);
+        set(&self.directory, &self.default_directory(), window, cx);
         self.url.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -680,7 +689,7 @@ impl Dashboard {
         self.draft_auto_update = self.prefs.auto_update;
         self.open_panel(Page::Settings, window, cx);
         self.status.clear();
-        set(&self.directory, &self.prefs.directory, window, cx);
+        set(&self.directory, &self.default_directory(), window, cx);
         if self.mode == Mode::Owned {
             self.transfer_draft = None;
             self.transfer_busy = false;
@@ -808,6 +817,39 @@ impl Dashboard {
             cx.notify();
             return;
         }
+        if self.mode == Mode::Owned {
+            let Some(client) = self.owned.clone() else {
+                self.status = "内置核心尚未启动".into();
+                cx.notify();
+                return;
+            };
+            if self.submitting {
+                return;
+            }
+            self.submitting = true;
+            self.status = "正在保存默认下载目录…".into();
+            cx.notify();
+            let raw = prefs.directory.clone();
+            let task = cx.background_spawn(async move {
+                let saved = client.save_download_settings(raw)?;
+                let mut prefs = prefs;
+                prefs.directory = saved.default_dir.clone();
+                let native_error = if cfg!(test) {
+                    None
+                } else {
+                    prefs.save_owned().err()
+                };
+                Ok::<_, String>((prefs, saved, native_error))
+            });
+            cx.spawn(async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |view, cx| {
+                    view.finish_owned_prefs(result, was_auto_update, cx)
+                });
+            })
+            .detach();
+            return;
+        }
         let saved = if self.mode == Mode::Live {
             prefs.save()
         } else if self.mode == Mode::Owned || cfg!(feature = "standalone-distribution") {
@@ -826,6 +868,44 @@ impl Dashboard {
             cx.notify();
             return;
         }
+        self.apply_saved_prefs(prefs, was_auto_update, cx);
+        self.close_panel(cx);
+        self.status = match self.mode {
+            Mode::Live | Mode::Owned => "已保存原生端偏好".into(),
+            Mode::Demo => "已保存本次模拟偏好；自动更新设置已保留".into(),
+            Mode::Offline => "已保存本次离线偏好；自动更新设置已保留".into(),
+        };
+        cx.notify();
+    }
+
+    fn finish_owned_prefs(
+        &mut self,
+        result: Result<(Preferences, DownloadSettings, Option<String>), String>,
+        was_auto_update: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.submitting = false;
+        match result {
+            Ok((prefs, saved, native_error)) => {
+                self.list.default_dir = saved.default_dir;
+                self.apply_saved_prefs(prefs, was_auto_update, cx);
+                self.close_panel(cx);
+                self.status = match native_error {
+                    Some(_) => "默认下载目录已保存；原生端偏好未能写入".into(),
+                    None => "已保存默认下载目录与原生端偏好".into(),
+                };
+            }
+            Err(error) => self.status = error,
+        }
+        cx.notify();
+    }
+
+    fn apply_saved_prefs(
+        &mut self,
+        prefs: Preferences,
+        was_auto_update: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.prefs = prefs;
         if !was_auto_update && self.auto_update_active() {
             match self.update.clone() {
@@ -836,13 +916,6 @@ impl Dashboard {
                 _ => {}
             }
         }
-        self.close_panel(cx);
-        self.status = match self.mode {
-            Mode::Live | Mode::Owned => "已保存原生端偏好".into(),
-            Mode::Demo => "已保存本次模拟偏好；自动更新设置已保留".into(),
-            Mode::Offline => "已保存本次离线偏好；自动更新设置已保留".into(),
-        };
-        cx.notify();
     }
 
     fn pick_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {

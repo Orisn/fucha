@@ -1746,9 +1746,15 @@ async fn open_destination(
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .open(naming::part_path(p))?;
+                .create_new(true)
+                .open(naming::part_path(p))
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        Error::InUse(p.clone())
+                    } else {
+                        e.into()
+                    }
+                })?;
             (p.clone(), r, file)
         }
         Destination::Dir(dir) => {
@@ -3664,6 +3670,41 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_destination_never_truncates_an_existing_part_or_final_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("download.bin");
+        let part = naming::part_path(&dest);
+        std::fs::write(&part, b"existing part").unwrap();
+        let error = open_destination(
+            &Destination::File(dest.clone()),
+            Some(5),
+            &Options::default(),
+            || "unused.bin".into(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error, Error::InUse(path) if path == dest));
+        assert_eq!(std::fs::read(&part).unwrap(), b"existing part");
+
+        std::fs::remove_file(&part).unwrap();
+        std::fs::write(&dest, b"existing final").unwrap();
+        let (opened, reservation, file) = open_destination(
+            &Destination::File(dest.clone()),
+            Some(5),
+            &Options::default(),
+            || "unused.bin".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing final");
+        assert_eq!(file.metadata().unwrap().len(), 5);
+        drop(file);
+        drop(reservation);
     }
 
     #[test]

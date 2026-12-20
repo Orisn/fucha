@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod file;
 pub mod keychain;
 
 /// The order of a date's day, month and year.
