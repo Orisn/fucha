@@ -5,6 +5,7 @@ use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelu
 use semver::Version;
 use std::{
     fs, io,
+    io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -18,6 +19,8 @@ use std::{
 const VERIFY: &str = "--fucha-verify-standalone-pair";
 const PROBE: &str = "--fucha-probe-installed-pair";
 const DEFERRED: &str = "--fucha-start-after-update";
+pub const STARTUP_FLAG: &str = "--fucha-startup";
+const RESTORE_FILE: &str = "restore.request";
 
 pub fn version() -> Result<Version, String> {
     option_env!("FUCHA_STANDALONE_VERSION")
@@ -43,7 +46,27 @@ fn expected(path: &Path) -> Result<pairs::Pair, String> {
 #[derive(Debug)]
 pub enum Startup {
     AlreadyForwarded,
-    Primary(pairs::Lock),
+    Primary { guard: pairs::Lock, startup: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingInstance {
+    ExitSilently,
+    RequestRestore,
+}
+
+fn existing_instance_action(startup_requested: bool) -> ExistingInstance {
+    if startup_requested {
+        ExistingInstance::ExitSilently
+    } else {
+        ExistingInstance::RequestRestore
+    }
+}
+
+fn strip_startup_flag(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != STARTUP_FLAG);
+    args.len() != before
 }
 
 pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
@@ -65,6 +88,7 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
     if deferred {
         args.clear();
     }
+    let startup_requested = !deferred && strip_startup_flag(args);
     let install = pairs::Install::locate(&current).map_err(|e| e.to_string())?;
     let selected = install
         .selected_for(deferred)
@@ -74,26 +98,37 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
         if deferred {
             return Err("这份待确认程序已不是选定的浮槎版本".into());
         }
-        start_command(&selected)
-            .args(args)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let mut command = start_command(&selected);
+        if startup_requested {
+            command.arg(STARTUP_FLAG);
+        }
+        command.args(args).spawn().map_err(|e| e.to_string())?;
         return Ok(Startup::AlreadyForwarded);
     }
 
     // This global GUI gate coordinates both the installed shortcut and any portable copy using
     // the same owned profile. Core has its own lock. Only a validated restart can wait for it.
-    let guard_path = private_product_dir()?.join("standalone-gui.lock");
+    let product_dir = private_product_dir()?;
+    let guard_path = product_dir.join("standalone-gui.lock");
     let deadline = Instant::now() + Duration::from_secs(if deferred { 15 } else { 0 });
     loop {
         match pairs::lock_file(&guard_path) {
             Ok(guard) => {
-                return Ok(Startup::Primary(guard));
+                let _ = clear_restore_request_at(&product_dir);
+                return Ok(Startup::Primary {
+                    guard,
+                    startup: startup_requested,
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(75));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && !deferred => {
+                if existing_instance_action(startup_requested) == ExistingInstance::RequestRestore
+                    && let Err(error) = write_restore_request_at(&product_dir)
+                {
+                    eprintln!("Fucha could not request existing window restore: {error}");
+                }
                 return Ok(Startup::AlreadyForwarded);
             }
             Err(e) => return Err(format!("无法锁定浮槎独立版：{e}")),
@@ -204,6 +239,65 @@ fn wait_probe(mut child: std::process::Child) -> io::Result<()> {
     Err(io::ErrorKind::TimedOut.into())
 }
 
+fn write_restore_request_at(dir: &Path) -> io::Result<()> {
+    let path = dir.join(RESTORE_FILE);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(b"restore\n")?;
+            file.flush()
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn take_restore_request_at(dir: &Path) -> io::Result<bool> {
+    match fs::remove_file(dir.join(RESTORE_FILE)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn clear_restore_request_at(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(RESTORE_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "standalone-distribution")),
+    allow(dead_code)
+)]
+pub fn take_restore_request() -> bool {
+    let Ok(dir) = private_product_dir() else {
+        return false;
+    };
+    take_restore_request_at(&dir).unwrap_or(false)
+}
+
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "standalone-distribution")),
+    allow(dead_code)
+)]
+pub fn clear_restore_request() -> Result<(), String> {
+    let base = dirs::data_local_dir().ok_or("找不到当前用户的本地数据目录")?;
+    let product = base.join("Fucha");
+    match fs::symlink_metadata(&product) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {}
+    }
+    let product = private_product_dir()?;
+    clear_restore_request_at(&product).map_err(|error| error.to_string())
+}
+
 fn private_product_dir() -> Result<PathBuf, String> {
     let base = dirs::data_local_dir()
         .ok_or("找不到当前用户的本地数据目录")?
@@ -221,6 +315,7 @@ pub fn private_standalone_cache() -> Result<PathBuf, String> {
 
 fn own_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let path = parent.join(name);
+    #[allow(unused_mut)]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -299,4 +394,56 @@ fn run_probe_window() -> bool {
         .detach();
     });
     drawn.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_flag_is_stripped_before_mode_parsing() {
+        let mut args = vec![STARTUP_FLAG.to_owned()];
+        assert!(strip_startup_flag(&mut args));
+        assert!(args.is_empty());
+
+        let mut mixed = vec![STARTUP_FLAG.to_owned(), "--offline".to_owned()];
+        assert!(strip_startup_flag(&mut mixed));
+        assert_eq!(mixed, ["--offline"]);
+
+        let mut plain = vec!["--owned-dev".to_owned()];
+        assert!(!strip_startup_flag(&mut plain));
+        assert_eq!(plain, ["--owned-dev"]);
+    }
+
+    #[test]
+    fn startup_second_launch_exits_silently_while_normal_launch_requests_restore() {
+        assert_eq!(
+            existing_instance_action(true),
+            ExistingInstance::ExitSilently
+        );
+        assert_eq!(
+            existing_instance_action(false),
+            ExistingInstance::RequestRestore
+        );
+    }
+
+    #[test]
+    fn restore_request_marker_is_idempotent_and_consumed_once() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!take_restore_request_at(temp.path()).unwrap());
+        write_restore_request_at(temp.path()).unwrap();
+        write_restore_request_at(temp.path()).unwrap();
+        assert!(take_restore_request_at(temp.path()).unwrap());
+        assert!(!take_restore_request_at(temp.path()).unwrap());
+        clear_restore_request_at(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn restore_request_can_be_cleared_after_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        write_restore_request_at(temp.path()).unwrap();
+        clear_restore_request_at(temp.path()).unwrap();
+        assert!(!temp.path().join(RESTORE_FILE).exists());
+        clear_restore_request_at(temp.path()).unwrap();
+    }
 }

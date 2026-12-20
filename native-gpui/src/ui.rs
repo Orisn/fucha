@@ -72,6 +72,14 @@ pub struct Dashboard {
     panel_exit_from: f32,
     draft_reduce_motion: bool,
     draft_auto_update: bool,
+    draft_background_keep_alive: bool,
+    draft_startup: bool,
+    desktop: Arc<crate::desktop::DesktopState>,
+    #[cfg_attr(
+        not(all(target_os = "windows", feature = "standalone-distribution")),
+        allow(dead_code)
+    )]
+    window_handle: gpui::AnyWindowHandle,
     transfer_draft: Option<TransferSettings>,
     transfer_busy: bool,
     transfer_note: String,
@@ -182,9 +190,12 @@ impl Dashboard {
         mode: Mode,
         prefs: Preferences,
         status: String,
+        desktop: Arc<crate::desktop::DesktopState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let window_handle = window.window_handle();
+        desktop.set_background_keep_alive(prefs.background_keep_alive);
         let mut input = |placeholder: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
@@ -265,6 +276,10 @@ impl Dashboard {
             panel_exit_from: 1.0,
             draft_reduce_motion: prefs.reduced_motion,
             draft_auto_update: prefs.auto_update,
+            draft_background_keep_alive: prefs.background_keep_alive,
+            draft_startup: prefs.startup,
+            desktop,
+            window_handle,
             transfer_draft: None,
             transfer_busy: false,
             transfer_note: String::new(),
@@ -316,26 +331,83 @@ impl Dashboard {
         if let Some(owned) = view.owned.clone() {
             // GPUI's app-quit callback only has 200 ms. Delay the native close until the
             // bounded companion shutdown has finished instead of killing a file flush.
-            let waiting = std::cell::Cell::new(false);
-            let updating = view.applying_update.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                if updating.load(std::sync::atomic::Ordering::Acquire) || waiting.replace(true) {
-                    return false;
-                }
-                let handle = window.window_handle();
-                let owned = owned.clone();
-                let stop = cx
-                    .background_executor()
-                    .spawn(async move { owned.shutdown() });
-                cx.spawn(async move |cx| {
-                    let _ = stop.await;
-                    cx.update(|cx| {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    });
-                })
-                .detach();
-                false
-            });
+            #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+            {
+                let updating = view.applying_update.clone();
+                let desktop = view.desktop.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let updating_now = updating.load(std::sync::atomic::Ordering::Acquire);
+                    match desktop.close_action(updating_now) {
+                        crate::desktop::CloseAction::Suppress => false,
+                        crate::desktop::CloseAction::HideToTray => {
+                            if crate::desktop::hide_window(window) {
+                                desktop.set_hidden(true);
+                                return false;
+                            }
+                            if !desktop.begin_shutdown() {
+                                return false;
+                            }
+                            let handle = window.window_handle();
+                            let owned = owned.clone();
+                            let stop = cx
+                                .background_executor()
+                                .spawn(async move { owned.shutdown() });
+                            cx.spawn(async move |cx| {
+                                let _ = stop.await;
+                                cx.update(|cx| {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                });
+                            })
+                            .detach();
+                            false
+                        }
+                        crate::desktop::CloseAction::ShutdownAndExit => {
+                            if !desktop.begin_shutdown() {
+                                return false;
+                            }
+                            let handle = window.window_handle();
+                            let owned = owned.clone();
+                            let stop = cx
+                                .background_executor()
+                                .spawn(async move { owned.shutdown() });
+                            cx.spawn(async move |cx| {
+                                let _ = stop.await;
+                                cx.update(|cx| {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                });
+                            })
+                            .detach();
+                            false
+                        }
+                    }
+                });
+            }
+            #[cfg(not(all(target_os = "windows", feature = "standalone-distribution")))]
+            {
+                let waiting = std::cell::Cell::new(false);
+                let updating = view.applying_update.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    if updating.load(std::sync::atomic::Ordering::Acquire) || waiting.replace(true)
+                    {
+                        return false;
+                    }
+                    let handle = window.window_handle();
+                    let owned = owned.clone();
+                    let stop = cx
+                        .background_executor()
+                        .spawn(async move { owned.shutdown() });
+                    cx.spawn(async move |cx| {
+                        let _ = stop.await;
+                        cx.update(|cx| {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                    })
+                    .detach();
+                    false
+                });
+            }
         }
         chrome::sync(window, cx.theme().is_dark());
         #[cfg(target_os = "windows")]
@@ -393,6 +465,20 @@ impl Dashboard {
                         .update(cx, |view, cx| view.tick_browser_handoff(cx))
                         .is_err()
                     {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+        if view.mode == Mode::Owned && !cfg!(test) {
+            cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    if weak.update(cx, |view, cx| view.tick_desktop(cx)).is_err() {
                         break;
                     }
                 }
@@ -659,6 +745,68 @@ impl Dashboard {
         }
     }
 
+    #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+    fn tick_desktop(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Owned {
+            return;
+        }
+        if crate::standalone_distribution::take_restore_request() {
+            self.restore_window(cx);
+        }
+        for action in crate::tray::poll_events() {
+            match action {
+                crate::tray::TrayAction::Restore => self.restore_window(cx),
+                crate::tray::TrayAction::Exit => self.request_exit(cx),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+    fn restore_window(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let desktop = self.desktop.clone();
+        if handle
+            .update(cx, |_, window, app| {
+                crate::desktop::restore_window(window);
+                window.refresh();
+                app.activate(true);
+            })
+            .is_ok()
+        {
+            desktop.set_hidden(false);
+            cx.notify();
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+    fn request_exit(&mut self, cx: &mut Context<Self>) {
+        if self
+            .applying_update
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        self.desktop.request_exit();
+        if !self.desktop.begin_shutdown() {
+            return;
+        }
+        let handle = self.window_handle;
+        if let Some(owned) = self.owned.clone() {
+            let stop = cx
+                .background_executor()
+                .spawn(async move { owned.shutdown() });
+            cx.spawn(async move |_, cx| {
+                let _ = stop.await;
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            })
+            .detach();
+        } else {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
     #[cfg(feature = "edge-handoff")]
     fn open_browser_extension(&mut self, cx: &mut Context<Self>) {
         match crate::browser_integration::open_extension_folder() {
@@ -716,6 +864,8 @@ impl Dashboard {
     fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft_reduce_motion = self.prefs.reduced_motion;
         self.draft_auto_update = self.prefs.auto_update;
+        self.draft_background_keep_alive = self.prefs.background_keep_alive;
+        self.draft_startup = self.prefs.startup;
         #[cfg(feature = "edge-handoff")]
         {
             self.draft_browser_takeover = self.prefs.browser_takeover;
@@ -850,6 +1000,8 @@ impl Dashboard {
             reduced_motion: self.draft_reduce_motion,
             auto_update: self.draft_auto_update,
             browser_takeover,
+            background_keep_alive: self.draft_background_keep_alive,
+            startup: self.draft_startup,
         };
         if let Err(e) = check_dir(&prefs.directory) {
             self.status = e;
@@ -868,6 +1020,25 @@ impl Dashboard {
             cx.notify();
             return;
         }
+        #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+        let startup_changed = prefs.startup != self.prefs.startup;
+        #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+        if startup_changed && self.mode == Mode::Owned && !cfg!(test) {
+            let result = if prefs.startup {
+                crate::autostart::enable()
+            } else {
+                crate::autostart::disable()
+            };
+            if let Err(e) = result {
+                #[cfg(feature = "edge-handoff")]
+                if browser_changed && self.mode == Mode::Owned && !cfg!(test) {
+                    let _ = self.apply_browser_preference(self.prefs.browser_takeover);
+                }
+                self.status = e;
+                cx.notify();
+                return;
+            }
+        }
         let saved = if self.mode == Mode::Live {
             prefs.save()
         } else if self.mode == Mode::Owned || cfg!(feature = "standalone-distribution") {
@@ -882,6 +1053,14 @@ impl Dashboard {
             Preferences::save_auto_update(prefs.auto_update)
         };
         if let Err(e) = saved {
+            #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+            if startup_changed && self.mode == Mode::Owned && !cfg!(test) {
+                let _ = if self.prefs.startup {
+                    crate::autostart::enable()
+                } else {
+                    crate::autostart::disable()
+                };
+            }
             #[cfg(feature = "edge-handoff")]
             if browser_changed && self.mode == Mode::Owned && !cfg!(test) {
                 let _ = self.apply_browser_preference(self.prefs.browser_takeover);
@@ -891,6 +1070,8 @@ impl Dashboard {
             return;
         }
         self.prefs = prefs;
+        self.desktop
+            .set_background_keep_alive(self.prefs.background_keep_alive);
         #[cfg(feature = "edge-handoff")]
         if self.prefs.browser_takeover {
             self.browser_heartbeat_at = None;

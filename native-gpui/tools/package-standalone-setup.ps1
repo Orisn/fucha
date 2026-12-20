@@ -49,8 +49,21 @@ $machineKey = "HKLM:\$uninstallLeaf"
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
 $browserHandoff = Join-Path $env:LOCALAPPDATA 'Fucha\browser-handoff-v1'
 $browserExtension = Join-Path $env:LOCALAPPDATA 'Fucha\browser-extension-v1'
+$restoreMarker = Join-Path $env:LOCALAPPDATA 'Fucha\restore.request'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$runValue = 'FuchaStandalone'
+$foreignRunValue = 'FuchaSmokeForeign'
+$foreignRunCommand = '"C:\Other\app.exe" /startup'
+function Get-RunValue([string] $Name) {
+    if (-not (Test-Path -LiteralPath $runKey)) { return $null }
+    $item = Get-ItemProperty -LiteralPath $runKey -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    return $item.PSObject.Properties[$Name].Value
+}
 if ((Test-Path -LiteralPath $userKey) -or (Test-Path -LiteralPath $machineKey) -or (Test-Path -LiteralPath $shortcut) -or
-    (Test-Path -LiteralPath $browserHandoff) -or (Test-Path -LiteralPath $browserExtension)) {
+    (Test-Path -LiteralPath $browserHandoff) -or (Test-Path -LiteralPath $browserExtension) -or
+    (Test-Path -LiteralPath $restoreMarker) -or ($null -ne (Get-RunValue $runValue)) -or
+    ($null -ne (Get-RunValue $foreignRunValue))) {
     throw 'Setup smoke must run in a clean Windows user; refusing to touch an existing standalone installation'
 }
 
@@ -91,6 +104,43 @@ function Assert-InstalledWindow([string] $Executable) {
             Start-Sleep -Milliseconds 200
         }
         if (-not $ready) { throw 'Default launch did not open the GPUI window and the matching owned Core' }
+        if ($null -ne (Get-RunValue $runValue)) {
+            throw 'Default launch must not create the opt-in startup entry'
+        }
+        $second = Start-Process -FilePath $Executable -WorkingDirectory $directory -PassThru
+        try {
+            if (-not $second.WaitForExit(15000) -or $second.ExitCode -ne 0) {
+                throw 'Second normal launch did not exit as a single instance'
+            }
+        } finally {
+            if (-not $second.HasExited) { Stop-Process -Id $second.Id -Force }
+            $second.Dispose()
+        }
+        $restoreTimer = [Diagnostics.Stopwatch]::StartNew()
+        while ((Test-Path -LiteralPath $restoreMarker) -and $restoreTimer.Elapsed.TotalSeconds -lt 5) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (Test-Path -LiteralPath $restoreMarker) {
+            throw 'Primary instance did not consume the single-instance restore request'
+        }
+        $startupProbe = Start-Process -FilePath $Executable -ArgumentList @('--fucha-startup') -WorkingDirectory $directory -PassThru
+        try {
+            if (-not $startupProbe.WaitForExit(15000) -or $startupProbe.ExitCode -ne 0) {
+                throw 'Startup-flagged second launch did not exit as a single instance'
+            }
+        } finally {
+            if (-not $startupProbe.HasExited) { Stop-Process -Id $startupProbe.Id -Force }
+            $startupProbe.Dispose()
+        }
+        if (Test-Path -LiteralPath $restoreMarker) {
+            throw 'Startup-flagged second launch must not wake the existing window'
+        }
+        $process.Refresh()
+        $children = @(Get-Process -Name 'fucha-owned-runtime' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -ieq $companion })
+        if ($process.HasExited -or $children.Count -ne 1) {
+            throw 'Single-instance launch disturbed the running standalone app or duplicated its Core'
+        }
         if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(18000)) {
             throw 'Installed standalone app did not close its Core gracefully'
         }
@@ -161,7 +211,16 @@ try {
     Move-Item -LiteralPath $writeProbe -Destination $renamed
     Remove-Item -LiteralPath $renamed
     Invoke-VerifiedProcess (Join-Path $installed 'fucha-gpui.exe') @('--fucha-verify-standalone-pair')
-    Assert-InstalledWindow (Join-Path $installed 'fucha-gpui.exe')
+    $installedGui = Join-Path $installed 'fucha-gpui.exe'
+    Assert-InstalledWindow $installedGui
+    # Seed Fucha's exact opt-in startup value, an unrelated value and a restore marker to prove
+    # the real uninstaller cleanup removes only Fucha's own state.
+    $ownedRunCommand = "`"$installedGui`" --fucha-startup"
+    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $runKey -Name $runValue -Value $ownedRunCommand
+    Set-ItemProperty -LiteralPath $runKey -Name $foreignRunValue -Value $foreignRunCommand
+    New-Item -ItemType Directory -Force -Path (Split-Path $restoreMarker -Parent) | Out-Null
+    Set-Content -LiteralPath $restoreMarker -Value 'restore' -Encoding ascii
     $sentinel = Join-Path $profile 'downloads\must-keep.txt'
     'keep test data' | Set-Content -Encoding ascii -LiteralPath $sentinel
     $queuePath = Join-Path $profile 'data\fucha-queue.json'
@@ -179,6 +238,13 @@ try {
         throw 'Setup/uninstall must leave the owned queue, downloads and legacy profile untouched'
     }
     Assert-NoFuchaBrowserFiles 'Uninstall cleanup'
+    if ($null -ne (Get-RunValue $runValue) -or (Test-Path -LiteralPath $restoreMarker)) {
+        throw 'Uninstall cleanup left Fucha startup or restore state behind'
+    }
+    if ((Get-RunValue $foreignRunValue) -cne $foreignRunCommand) {
+        throw 'Uninstall cleanup modified an unrelated startup value'
+    }
+    Remove-ItemProperty -LiteralPath $runKey -Name $foreignRunValue -ErrorAction SilentlyContinue
 
     $setupSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
     Set-Content -LiteralPath $sums -Encoding ascii -Value @("$sha  $zipName", "$setupSha  $setupName")
@@ -186,6 +252,9 @@ try {
 } finally {
     if ($uninstaller -and (Test-Path -LiteralPath $uninstaller)) {
         Invoke-VerifiedProcess $uninstaller @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
+    }
+    if (Test-Path -LiteralPath $runKey) {
+        Remove-ItemProperty -LiteralPath $runKey -Name $foreignRunValue -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }

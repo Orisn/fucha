@@ -10,7 +10,16 @@ fn mount(cx: &mut TestAppContext, mode: Mode) -> (Entity<Dashboard>, &mut Visual
     });
     let mut dashboard = None;
     let (_, window) = cx.add_window_view(|w, cx| {
-        let view = cx.new(|cx| Dashboard::new(mode, Preferences::default(), String::new(), w, cx));
+        let view = cx.new(|cx| {
+            Dashboard::new(
+                mode,
+                Preferences::default(),
+                String::new(),
+                std::sync::Arc::new(crate::desktop::DesktopState::default()),
+                w,
+                cx,
+            )
+        });
         dashboard = Some(view.clone());
         Root::new(view, w, cx)
     });
@@ -71,6 +80,55 @@ fn confirmation_and_settings(cx: &mut TestAppContext) {
     click(cx, "settings");
     click(cx, "prefs-save");
     view.read_with(cx, |v, _| assert!(matches!(v.page, Page::List)));
+}
+
+#[gpui::test]
+fn desktop_preferences_save_without_touching_real_settings(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Offline);
+    view.update_in(cx, |view, _, cx| {
+        view.draft_background_keep_alive = true;
+        view.draft_startup = true;
+        view.save(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(view.prefs.background_keep_alive);
+        assert!(view.prefs.startup);
+        assert!(view.desktop.background_keep_alive());
+    });
+    view.update_in(cx, |view, _, cx| {
+        view.draft_background_keep_alive = false;
+        view.draft_startup = false;
+        view.save(cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(!view.prefs.background_keep_alive);
+        assert!(!view.prefs.startup);
+        assert!(!view.desktop.background_keep_alive());
+    });
+}
+
+#[gpui::test]
+fn desktop_preferences_drafts_reset_when_settings_reopens(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    view.update_in(cx, |view, window, cx| view.settings(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, _, cx| {
+        view.draft_background_keep_alive = true;
+        view.draft_startup = true;
+        cx.notify();
+    });
+    view.update_in(cx, |view, window, cx| view.cancel_panel(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| view.settings(window, cx));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(!view.draft_background_keep_alive);
+        assert!(!view.draft_startup);
+        assert!(!view.prefs.background_keep_alive);
+        assert!(!view.prefs.startup);
+    });
 }
 
 #[cfg(feature = "standalone")]

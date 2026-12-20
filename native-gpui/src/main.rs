@@ -3,11 +3,14 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+mod autostart;
 #[cfg(feature = "edge-handoff")]
 mod browser_integration;
 mod chrome;
 mod connection;
 mod demo;
+mod desktop;
 #[cfg(feature = "edge-handoff")]
 mod edge_inbox;
 mod ipc;
@@ -18,6 +21,8 @@ mod pair_updates;
 mod settings;
 #[cfg(feature = "standalone-distribution")]
 mod standalone_distribution;
+#[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+mod tray;
 mod ui;
 mod updater;
 #[cfg(feature = "edge-handoff")]
@@ -46,17 +51,28 @@ fn main() {
             }
         }
         if args.as_slice() == [browser_integration::UNINSTALL_FLAG] {
-            match browser_integration::uninstall_cleanup() {
-                Ok(()) => std::process::exit(0),
-                Err(error) => {
-                    eprintln!("Fucha uninstall cleanup failed: {error}");
-                    std::process::exit(1);
+            let mut errors = Vec::new();
+            if let Err(error) = browser_integration::uninstall_cleanup() {
+                errors.push(error);
+            }
+            #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+            {
+                if let Err(error) = autostart::uninstall_cleanup() {
+                    errors.push(error);
+                }
+                if let Err(error) = standalone_distribution::clear_restore_request() {
+                    errors.push(error);
                 }
             }
+            if errors.is_empty() {
+                std::process::exit(0);
+            }
+            eprintln!("Fucha uninstall cleanup failed: {}", errors.join("；"));
+            std::process::exit(1);
         }
     }
     #[cfg(feature = "standalone-distribution")]
-    let args_and_guard = {
+    let (args, _standalone_instance, startup_requested) = {
         let mut args = args;
         let action = standalone_distribution::startup(&mut args).unwrap_or_else(|hint| {
             eprintln!("{hint}");
@@ -64,11 +80,11 @@ fn main() {
         });
         match action {
             standalone_distribution::Startup::AlreadyForwarded => return,
-            standalone_distribution::Startup::Primary(guard) => (args, guard),
+            standalone_distribution::Startup::Primary { guard, startup } => (args, guard, startup),
         }
     };
-    #[cfg(feature = "standalone-distribution")]
-    let (args, _standalone_instance) = args_and_guard;
+    #[cfg(not(feature = "standalone-distribution"))]
+    let startup_requested = false;
     let mode = Mode::parse(&args).unwrap_or_else(|hint| {
         eprintln!("{hint}");
         std::process::exit(2);
@@ -110,6 +126,33 @@ fn main() {
             if prefs.dark {
                 Theme::change(ThemeMode::Dark, None, cx);
             }
+            let desktop = std::sync::Arc::new(desktop::DesktopState::default());
+            #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+            let tray_ready = if mode == Mode::Owned {
+                match tray::install() {
+                    Ok(()) => {
+                        desktop.set_tray_available(true);
+                        true
+                    }
+                    Err(error) => {
+                        eprintln!("Fucha tray unavailable: {error}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            #[cfg(not(all(target_os = "windows", feature = "standalone-distribution")))]
+            let tray_ready = false;
+            let hide_on_start = startup_requested && tray_ready;
+            desktop.set_background_keep_alive(prefs.background_keep_alive);
+            desktop.set_hidden(hide_on_start);
+            #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+            cx.on_app_quit(|_| {
+                tray::shutdown();
+                async {}
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -121,12 +164,17 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(900.), px(560.))),
+                    show: !hide_on_start,
+                    focus: !hide_on_start,
                     ..Default::default()
                 },
                 move |window, cx| {
                     window.set_window_title("浮槎  ·  The Star Raft");
-                    let view = cx.new(|cx| Dashboard::new(mode, prefs, notice, window, cx));
-                    cx.activate(true);
+                    let view = cx
+                        .new(|cx| Dashboard::new(mode, prefs, notice, desktop.clone(), window, cx));
+                    if !hide_on_start {
+                        cx.activate(true);
+                    }
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )

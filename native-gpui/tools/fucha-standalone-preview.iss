@@ -1,7 +1,8 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; This installer owns precisely its two-binary bootstrap pair and program shortcut.
 ; No changes to legacy MDM, the GPUI preview, browser login data, preferences or downloads.
-; Uninstall removes only Fucha's own opt-in browser registration and embedded extension files.
+; Uninstall removes only Fucha's own opt-in browser registration, embedded extension files,
+; exact-matching per-user startup value and private restore marker.
 #ifndef PreviewVersion
   #error PreviewVersion is required
 #endif

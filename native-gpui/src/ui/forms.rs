@@ -279,6 +279,51 @@ impl Dashboard {
         ))
     }
 
+    #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+    fn desktop_settings(&self, cx: &mut Context<Self>) -> Div {
+        col()
+            .gap_2()
+            .child(
+                Switch::new("background-keep-alive-toggle")
+                    .label("关闭窗口后继续在托盘运行")
+                    .checked(self.draft_background_keep_alive)
+                    .disabled(self.submitting || self.closing)
+                    .on_change(cx.listener(|view, checked, _, cx| {
+                        view.draft_background_keep_alive = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(hint(
+                "默认关闭。开启后点击关闭只隐藏窗口，下载与浏览器接管继续运行；请用托盘菜单“退出浮槎”安全关闭内置核心。",
+                cx,
+            ))
+            .child(
+                Switch::new("startup-toggle")
+                    .label("登录 Windows 时自动启动")
+                    .checked(self.draft_startup)
+                    .disabled(self.submitting || self.closing)
+                    .on_change(cx.listener(|view, checked, _, cx| {
+                        view.draft_startup = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(hint(
+                "默认关闭。启动项指向稳定入口 fucha-gpui.exe 并带 --fucha-startup，隐藏启动到托盘；更新后路径保持不变。",
+                cx,
+            ))
+            .when(!self.desktop.tray_available(), |el| {
+                el.child(hint(
+                    "当前系统托盘不可用；关闭窗口仍会安全退出内置核心，开机启动会直接显示窗口。",
+                    cx,
+                ))
+            })
+    }
+
+    #[cfg(not(all(target_os = "windows", feature = "standalone-distribution")))]
+    fn desktop_settings(&self, _cx: &mut Context<Self>) -> Div {
+        col()
+    }
+
     pub(super) fn settings_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let dark = cx.theme().is_dark();
         let fields = col()
@@ -406,6 +451,11 @@ impl Dashboard {
             .when(self.mode != Mode::Live, |el| {
                 el.child(group("浏览器接管", self.browser_settings(cx)))
             })
+            .when(
+                self.mode == Mode::Owned
+                    && cfg!(all(target_os = "windows", feature = "standalone-distribution")),
+                |el| el.child(group("后台与启动", self.desktop_settings(cx))),
+            )
             .child(hint(
                 if self.mode == Mode::Owned {
                     "传输设置只由浮槎自己的内置核心读取。"

@@ -13,7 +13,7 @@ default-run = "fucha-gpui"
 # Independent distribution, developer and acceptance builds. GPUI preview still uses its old channel.
 [features]
 standalone = []
-standalone-distribution = ["standalone", "edge-handoff"]
+standalone-distribution = ["standalone", "edge-handoff", "dep:tray-icon"]
 edge-handoff = ["standalone"]
 
 [dependencies]
@@ -42,6 +42,7 @@ incremental = false
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
+tray-icon = { version = "=0.25.1", default-features = false, optional = true }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

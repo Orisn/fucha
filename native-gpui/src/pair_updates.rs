@@ -714,6 +714,8 @@ mod tests {
         let installed = Install::locate(&base.gui()).unwrap();
         let stable_before = installed.stable_gui();
         assert_eq!(stable_before, base.gui());
+        #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+        let startup_before = crate::autostart::startup_command(&stable_before).unwrap();
         installed
             .activate(
                 &candidate.path,
@@ -728,6 +730,11 @@ mod tests {
         installed.confirm_ready(&active.gui()).unwrap();
         let active_install = Install::locate(&active.gui()).unwrap();
         assert_eq!(active_install.stable_gui(), stable_before);
+        #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]
+        assert_eq!(
+            crate::autostart::startup_command(&active_install.stable_gui()).unwrap(),
+            startup_before
+        );
         assert!(stable_before.is_file());
         assert_eq!(
             active_install.selected().unwrap().identity,

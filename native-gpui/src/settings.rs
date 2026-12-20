@@ -12,6 +12,10 @@ pub struct Preferences {
     pub auto_update: bool,
     #[serde(default)]
     pub browser_takeover: bool,
+    #[serde(default)]
+    pub background_keep_alive: bool,
+    #[serde(default)]
+    pub startup: bool,
 }
 
 fn default_auto_update() -> bool {
@@ -26,6 +30,8 @@ impl Default for Preferences {
             reduced_motion: false,
             auto_update: true,
             browser_takeover: false,
+            background_keep_alive: false,
+            startup: false,
         }
     }
 }
@@ -105,10 +111,24 @@ mod tests {
         let prefs: Preferences = serde_json::from_str(r#"{"directory":"","dark":false}"#).unwrap();
         assert!(prefs.auto_update);
         assert!(!prefs.browser_takeover);
+        assert!(!prefs.background_keep_alive);
+        assert!(!prefs.startup);
         assert!(Preferences::default().auto_update);
         assert!(!Preferences::default().browser_takeover);
+        assert!(!Preferences::default().background_keep_alive);
+        assert!(!Preferences::default().startup);
         let accepted: Preferences =
             serde_json::from_str(r#"{"directory":"","dark":false,"auto_update":false}"#).unwrap();
         assert!(!accepted.auto_update);
+        assert!(!accepted.background_keep_alive);
+        assert!(!accepted.startup);
+
+        let explicit: Preferences = serde_json::from_str(
+            r#"{"directory":"","dark":false,"auto_update":false,"browser_takeover":true,"background_keep_alive":true,"startup":true}"#,
+        )
+        .unwrap();
+        assert!(explicit.browser_takeover);
+        assert!(explicit.background_keep_alive);
+        assert!(explicit.startup);
     }
 }
