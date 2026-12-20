@@ -181,6 +181,12 @@ impl Install {
         self.bundled.gui()
     }
 
+    /// Stable per-installation entry point. Browser native-messaging registration and the
+    /// per-user startup entry must point here, never into `.fucha-pairs/<generation>`.
+    pub fn stable_gui(&self) -> PathBuf {
+        self.root.join(GUI)
+    }
+
     pub fn selected(&self) -> io::Result<Pair> {
         self.selected_for(false)
     }
@@ -698,6 +704,35 @@ mod tests {
             b"leave alone"
         );
         assert!(base.gui().is_file());
+    }
+
+    #[test]
+    fn stable_host_entry_stays_at_root_across_pair_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = bundle(&temp.path().join("installed"), 0);
+        let candidate = bundle(&temp.path().join("candidate"), 1);
+        let installed = Install::locate(&base.gui()).unwrap();
+        let stable_before = installed.stable_gui();
+        assert_eq!(stable_before, base.gui());
+        installed
+            .activate(
+                &candidate.path,
+                &candidate.manifest.version,
+                &candidate.identity,
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let active = installed.selected_for(true).unwrap();
+        assert!(active.gui().starts_with(installed.root.join(ROOT)));
+        installed.confirm_ready(&active.gui()).unwrap();
+        let active_install = Install::locate(&active.gui()).unwrap();
+        assert_eq!(active_install.stable_gui(), stable_before);
+        assert!(stable_before.is_file());
+        assert_eq!(
+            active_install.selected().unwrap().identity,
+            candidate.identity
+        );
     }
 
     #[test]

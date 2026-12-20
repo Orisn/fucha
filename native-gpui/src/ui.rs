@@ -55,9 +55,15 @@ pub struct Dashboard {
     torrent_magnet_nonce: u64,
     torrent_magnet_input: Entity<InputState>,
     #[cfg(feature = "edge-handoff")]
-    edge_offer: Option<crate::edge_inbox::Offer>,
+    draft_browser_takeover: bool,
     #[cfg(feature = "edge-handoff")]
-    edge_loading: bool,
+    browser_note: String,
+    #[cfg(feature = "edge-handoff")]
+    browser_polling: bool,
+    #[cfg(feature = "edge-handoff")]
+    browser_heartbeat: bool,
+    #[cfg(feature = "edge-handoff")]
+    browser_heartbeat_at: Option<Instant>,
     panel_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     closing: bool,
@@ -242,9 +248,15 @@ impl Dashboard {
             torrent_magnet_nonce: 0,
             torrent_magnet_input,
             #[cfg(feature = "edge-handoff")]
-            edge_offer: None,
+            draft_browser_takeover: prefs.browser_takeover,
             #[cfg(feature = "edge-handoff")]
-            edge_loading: false,
+            browser_note: String::new(),
+            #[cfg(feature = "edge-handoff")]
+            browser_polling: false,
+            #[cfg(feature = "edge-handoff")]
+            browser_heartbeat: false,
+            #[cfg(feature = "edge-handoff")]
+            browser_heartbeat_at: None,
             panel_focus: cx.focus_handle(),
             previous_focus: None,
             closing: false,
@@ -362,6 +374,23 @@ impl Dashboard {
                         .await;
                     if weak
                         .update(cx, |view, cx| view.maybe_auto_check(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(feature = "edge-handoff")]
+        if view.mode == Mode::Owned && !cfg!(test) {
+            cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    if weak
+                        .update(cx, |view, cx| view.tick_browser_handoff(cx))
                         .is_err()
                     {
                         break;
@@ -499,23 +528,7 @@ impl Dashboard {
             self.revision += 1;
             self.status = "正在提交…".into();
             cx.notify();
-            #[cfg(feature = "edge-handoff")]
-            let accepted_edge = self
-                .edge_offer
-                .clone()
-                .filter(|offer| matches!(&cmd, Command::Add(request) if request.url == offer.url));
-            let task = cx.background_spawn(async move {
-                let result = ep.send(&cmd);
-                #[cfg(feature = "edge-handoff")]
-                if let (Ok(message), Some(offer)) = (&result, accepted_edge) {
-                    let cleared =
-                        crate::edge_inbox::Inbox::user().and_then(|inbox| inbox.consume(&offer));
-                    if !matches!(cleared, Ok(true)) {
-                        return Ok(format!("{message}；如仍有同一条待接收链接，请勿重复提交"));
-                    }
-                }
-                result
-            });
+            let task = cx.background_spawn(async move { ep.send(&cmd) });
             cx.spawn(async move |weak, cx| {
                 let result = task.await;
                 let _ = weak.update(cx, |view, cx| view.finish(result, cx));
@@ -540,97 +553,122 @@ impl Dashboard {
         cx.notify();
     }
     #[cfg(feature = "edge-handoff")]
-    fn load_edge_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != Mode::Owned
-            || self.edge_loading
-            || self.submitting
-            || self.closing
-            || !matches!(self.page, Page::Add)
-        {
+    fn tick_browser_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Owned {
             return;
         }
-        if !value(&self.url, cx).is_empty() {
-            self.status = "请先清空当前地址，再读取 Edge 链接；不会覆盖你填的内容".into();
-            cx.notify();
+        let Ok(inbox) = crate::edge_inbox::Inbox::user() else {
+            self.browser_heartbeat = false;
+            return;
+        };
+        let enabled = self.prefs.browser_takeover;
+        if enabled {
+            let now = Instant::now();
+            if self
+                .browser_heartbeat_at
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(500))
+                && inbox.touch_heartbeat().is_ok()
+            {
+                self.browser_heartbeat = true;
+                self.browser_heartbeat_at = Some(now);
+            }
+        } else if self.browser_heartbeat {
+            inbox.clear_heartbeat();
+            self.browser_heartbeat = false;
+            self.browser_heartbeat_at = None;
+        }
+        if self.browser_polling || !inbox.has_requests().unwrap_or(false) {
             return;
         }
-        let epoch = self.panel_epoch;
-        self.edge_loading = true;
-        cx.notify();
-        let read = cx.background_spawn(async {
-            crate::edge_inbox::Inbox::user().and_then(|inbox| inbox.peek())
+        self.browser_polling = true;
+        let control = self.endpoint.clone();
+        let task = cx.background_spawn(async move {
+            let mut results = Vec::new();
+            for _ in 0..8 {
+                let Some((request, outcome)) = inbox
+                    .service_one(|request| {
+                        if !enabled {
+                            return crate::edge_inbox::Outcome::Unavailable;
+                        }
+                        let Some(control) = &control else {
+                            return crate::edge_inbox::Outcome::Unavailable;
+                        };
+                        let Ok(add) = crate::browser_integration::browser_add(request) else {
+                            return crate::edge_inbox::Outcome::Refused;
+                        };
+                        match control.send(&Command::Add(add)) {
+                            Ok(_) => crate::edge_inbox::Outcome::Accepted,
+                            Err(_) => crate::edge_inbox::Outcome::Refused,
+                        }
+                    })
+                    .ok()
+                    .flatten()
+                else {
+                    break;
+                };
+                results.push((request.map(|r| r.filename), outcome));
+            }
+            results
         });
-        cx.spawn_in(window, async move |weak, cx| {
-            let offer = read.await;
-            let _ = weak.update_in(cx, |v, win, cx| {
-                if v.panel_epoch != epoch || v.closing || !matches!(v.page, Page::Add) {
-                    return;
-                }
-                v.edge_loading = false;
-                if !value(&v.url, cx).is_empty() {
-                    v.status = "你已输入其他地址，Edge 的链接仍保留".into();
-                } else {
-                    match offer {
-                        Ok(Some(offer)) => {
-                            set(&v.url, &offer.url, win, cx);
-                            v.edge_offer = Some(offer);
-                            v.status = "已读取 Edge 链接，请核对地址后手动确认下载".into();
-                        }
-                        Ok(None) => v.status = "暂无 Edge 待接收链接".into(),
-                        Err(_) => {
-                            v.status = "无法读取 Edge 交接，请确认已启用浮槎的独立扩展".into()
-                        }
+        cx.spawn(async move |weak, cx| {
+            let results = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.browser_polling = false;
+                let accepted_count = results
+                    .iter()
+                    .filter(|(_, outcome)| *outcome == crate::edge_inbox::Outcome::Accepted)
+                    .count();
+                let accepted: Vec<_> = results
+                    .iter()
+                    .filter(|(_, outcome)| *outcome == crate::edge_inbox::Outcome::Accepted)
+                    .filter_map(|(name, _)| name.clone())
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                let refused = results
+                    .iter()
+                    .filter(|(_, outcome)| *outcome == crate::edge_inbox::Outcome::Refused)
+                    .count();
+                if matches!(view.page, Page::List) {
+                    if accepted_count > 0 {
+                        view.status = if accepted.is_empty() {
+                            "已从浏览器接管下载".into()
+                        } else {
+                            format!("已从浏览器接管下载：{}", accepted.join("、"))
+                        };
+                    } else if refused > 0 {
+                        view.status = "核心未接收浏览器下载，浏览器将继续下载".into();
                     }
                 }
-                cx.notify();
+                if accepted_count > 0 {
+                    view.refresh(cx);
+                } else if !results.is_empty() {
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
     #[cfg(feature = "edge-handoff")]
-    fn discard_edge_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(offer) = self.edge_offer.clone() else {
-            return;
-        };
-        if self.submitting || self.closing || self.edge_loading {
-            return;
+    fn apply_browser_preference(&self, enabled: bool) -> Result<(), String> {
+        let paths = crate::browser_integration::Paths::runtime()?;
+        if enabled {
+            crate::browser_integration::enable(&paths)
+        } else {
+            crate::browser_integration::disable(&paths)
         }
-        let epoch = self.panel_epoch;
-        self.edge_loading = true;
+    }
+
+    #[cfg(feature = "edge-handoff")]
+    fn open_browser_extension(&mut self, cx: &mut Context<Self>) {
+        match crate::browser_integration::open_extension_folder() {
+            Ok(()) => self.browser_note = "已打开独立的浏览器扩展目录".into(),
+            Err(error) => self.browser_note = error,
+        }
         cx.notify();
-        let consume = cx.background_spawn(async move {
-            let result = crate::edge_inbox::Inbox::user().and_then(|inbox| inbox.consume(&offer));
-            (offer, result)
-        });
-        cx.spawn_in(window, async move |weak, cx| {
-            let (offer, result) = consume.await;
-            let _ = weak.update_in(cx, |v, window, cx| {
-                if v.panel_epoch != epoch || v.closing || !matches!(v.page, Page::Add) {
-                    return;
-                }
-                v.edge_loading = false;
-                if matches!(result, Ok(true)) {
-                    if value(&v.url, cx) == offer.url {
-                        set(&v.url, "", window, cx);
-                    }
-                    v.edge_offer = None;
-                    v.status = "已忽略该 Edge 链接，未开始下载".into();
-                } else {
-                    v.status = "该 Edge 链接未删除；可重新读取".into();
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn add_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "edge-handoff")]
-        {
-            self.edge_offer = None;
-            self.edge_loading = false;
-        }
         self.open_panel(Page::Add, window, cx);
         self.status.clear();
         self.later = false;
@@ -678,6 +716,11 @@ impl Dashboard {
     fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft_reduce_motion = self.prefs.reduced_motion;
         self.draft_auto_update = self.prefs.auto_update;
+        #[cfg(feature = "edge-handoff")]
+        {
+            self.draft_browser_takeover = self.prefs.browser_takeover;
+            self.browser_note.clear();
+        }
         self.open_panel(Page::Settings, window, cx);
         self.status.clear();
         set(&self.directory, &self.prefs.directory, window, cx);
@@ -797,13 +840,30 @@ impl Dashboard {
     }
     fn save(&mut self, cx: &mut Context<Self>) {
         let was_auto_update = self.prefs.auto_update;
+        #[cfg(feature = "edge-handoff")]
+        let browser_takeover = self.draft_browser_takeover;
+        #[cfg(not(feature = "edge-handoff"))]
+        let browser_takeover = false;
         let prefs = Preferences {
             directory: value(&self.directory, cx),
             dark: cx.theme().is_dark(),
             reduced_motion: self.draft_reduce_motion,
             auto_update: self.draft_auto_update,
+            browser_takeover,
         };
         if let Err(e) = check_dir(&prefs.directory) {
+            self.status = e;
+            cx.notify();
+            return;
+        }
+        #[cfg(feature = "edge-handoff")]
+        let browser_changed = prefs.browser_takeover != self.prefs.browser_takeover;
+        #[cfg(feature = "edge-handoff")]
+        if browser_changed
+            && self.mode == Mode::Owned
+            && !cfg!(test)
+            && let Err(e) = self.apply_browser_preference(prefs.browser_takeover)
+        {
             self.status = e;
             cx.notify();
             return;
@@ -822,11 +882,22 @@ impl Dashboard {
             Preferences::save_auto_update(prefs.auto_update)
         };
         if let Err(e) = saved {
+            #[cfg(feature = "edge-handoff")]
+            if browser_changed && self.mode == Mode::Owned && !cfg!(test) {
+                let _ = self.apply_browser_preference(self.prefs.browser_takeover);
+            }
             self.status = e;
             cx.notify();
             return;
         }
         self.prefs = prefs;
+        #[cfg(feature = "edge-handoff")]
+        if self.prefs.browser_takeover {
+            self.browser_heartbeat_at = None;
+        } else {
+            self.browser_heartbeat = false;
+            self.browser_heartbeat_at = None;
+        }
         if !was_auto_update && self.auto_update_active() {
             match self.update.clone() {
                 UpdateState::Available(release) => self.start_update_download(release, cx),

@@ -10,6 +10,8 @@ pub struct Preferences {
     pub reduced_motion: bool,
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+    #[serde(default)]
+    pub browser_takeover: bool,
 }
 
 fn default_auto_update() -> bool {
@@ -23,6 +25,7 @@ impl Default for Preferences {
             dark: false,
             reduced_motion: false,
             auto_update: true,
+            browser_takeover: false,
         }
     }
 }
@@ -101,7 +104,9 @@ mod tests {
     fn old_preferences_enable_auto_update_by_default() {
         let prefs: Preferences = serde_json::from_str(r#"{"directory":"","dark":false}"#).unwrap();
         assert!(prefs.auto_update);
+        assert!(!prefs.browser_takeover);
         assert!(Preferences::default().auto_update);
+        assert!(!Preferences::default().browser_takeover);
         let accepted: Preferences =
             serde_json::from_str(r#"{"directory":"","dark":false,"auto_update":false}"#).unwrap();
         assert!(!accepted.auto_update);

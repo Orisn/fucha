@@ -47,7 +47,10 @@ $uninstallLeaf = "Software\Microsoft\Windows\CurrentVersion\Uninstall\{$appId}_i
 $userKey = "HKCU:\$uninstallLeaf"
 $machineKey = "HKLM:\$uninstallLeaf"
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
-if ((Test-Path -LiteralPath $userKey) -or (Test-Path -LiteralPath $machineKey) -or (Test-Path -LiteralPath $shortcut)) {
+$browserHandoff = Join-Path $env:LOCALAPPDATA 'Fucha\browser-handoff-v1'
+$browserExtension = Join-Path $env:LOCALAPPDATA 'Fucha\browser-extension-v1'
+if ((Test-Path -LiteralPath $userKey) -or (Test-Path -LiteralPath $machineKey) -or (Test-Path -LiteralPath $shortcut) -or
+    (Test-Path -LiteralPath $browserHandoff) -or (Test-Path -LiteralPath $browserExtension)) {
     throw 'Setup smoke must run in a clean Windows user; refusing to touch an existing standalone installation'
 }
 
@@ -55,6 +58,12 @@ function Invoke-VerifiedProcess([string] $Executable, [string[]] $Arguments) {
     $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -PassThru -Wait
     try { if ($process.ExitCode -ne 0) { throw "Setup/uninstall exit code: $($process.ExitCode)" } }
     finally { $process.Dispose() }
+}
+
+function Assert-NoFuchaBrowserFiles([string] $Context) {
+    foreach ($dir in @($browserHandoff, $browserExtension)) {
+        if (Test-Path -LiteralPath $dir) { throw "$Context left Fucha browser files at $dir" }
+    }
 }
 
 function Assert-InstalledWindow([string] $Executable) {
@@ -93,6 +102,7 @@ function Assert-InstalledWindow([string] $Executable) {
         if ($queue.version -ne 1 -or @($queue.rows).Count -ne 0 -or (Test-Path -LiteralPath (Join-Path $ownedData 'ipc.json'))) {
             throw 'Unexpected own queue or listener on first default launch'
         }
+        Assert-NoFuchaBrowserFiles 'Default launch (browser takeover must remain off)'
     } finally {
         if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
         Get-Process -Name 'fucha-owned-runtime' -ErrorAction SilentlyContinue |
@@ -168,6 +178,7 @@ try {
         (Test-Path -LiteralPath $legacy) -or (Test-Path -LiteralPath $oldLegacy)) {
         throw 'Setup/uninstall must leave the owned queue, downloads and legacy profile untouched'
     }
+    Assert-NoFuchaBrowserFiles 'Uninstall cleanup'
 
     $setupSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
     Set-Content -LiteralPath $sums -Encoding ascii -Value @("$sha  $zipName", "$setupSha  $setupName")

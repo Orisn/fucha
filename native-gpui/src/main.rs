@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(feature = "edge-handoff")]
+mod browser_integration;
 mod chrome;
 mod connection;
 mod demo;
@@ -18,6 +20,8 @@ mod settings;
 mod standalone_distribution;
 mod ui;
 mod updater;
+#[cfg(feature = "edge-handoff")]
+mod win_registry;
 
 use gpui::{Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_component::{Root, Theme, ThemeMode};
@@ -27,6 +31,30 @@ use ui::Dashboard;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "edge-handoff")]
+    {
+        // Chromium launches the registered native host with the extension origin as argv[1].
+        // Handle it before GUI single-instance locking so host processes never collide with the
+        // running desktop window or its owned core.
+        if edge_inbox::is_native_host_invocation(&args) {
+            match edge_inbox::run_native_host(&args) {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("Fucha browser native host failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if args.as_slice() == [browser_integration::UNINSTALL_FLAG] {
+            match browser_integration::uninstall_cleanup() {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("Fucha uninstall cleanup failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     #[cfg(feature = "standalone-distribution")]
     let args_and_guard = {
         let mut args = args;

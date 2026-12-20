@@ -32,9 +32,9 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 
 当前基线使用 `src-tauri/src/{lib,pump}.rs` 中的进程内核心，**并没有**旧版仓库说明里的 8484 HTTP 服务。原生端使用现有 `crates/ipc/src/{lib,api}.rs` 的本机单行 JSON 协议，不新开网络端口。仅 `--live` 读取 `MDM_DATA_DIR`、程序旁的 `data` 或系统数据目录中的 `misterdownloadmanager` 下的端点信息。非标准路径请显式设置 `MDM_DATA_DIR`。目的地址固定为 IPv4 回环，端口由本机核心提供；不显示令牌，也不自动开启自动化 API。
 
-- 此版是**独立客户端**，不是自带下载引擎的独立安装包。如果由原版浮槎提供核心，关闭原版也会断开原生端。独立打包、单进程托管、浏览器扩展安装入口和 Tauri 专属设置不在此版。默认目录只对原生端新建任务预填，不是 MDM 的 General 全局目录。
+- 此目录同时构建普通预览客户端和 `standalone-distribution` 独立渠道。独立渠道自带受管核心、双 EXE 配对更新和显式选择的 Edge/Chrome 浏览器接管；普通预览仍可由原版浮槎提供核心，关闭原版也会断开原生端。独立版浏览器接管默认关闭，开启后只登记浮槎自己的宿主并释放内嵌扩展到 `%LOCALAPPDATA%\Fucha\browser-extension-v1`，不读取浏览器登录数据，不改 MDM。默认目录只对原生端新建任务预填，不是 MDM 的 General 全局目录。
 - 列表每秒刷新一次，不接收 Tauri 私有通知；核心对新增请求的 `ok` 仅表示收到，不代表任务已经开始或成功。请在列表中确认。选择单项“删除文件”时务必核对路径。
-- 自动化测试覆盖模拟状态、协议编解码、地址校验及 GPUI 窗口点击。不代表已验证 Windows 实机、真实 MDM、浏览器或实际网络下载。发布前请在隔离 Windows 用户和测试核心下验收目录、添加、队列、删除、断线与重连。
+- 自动化测试覆盖模拟状态、协议编解码、地址校验、GPUI 窗口点击，以及浏览器扩展单次 `suggest()`/超时回退、宿主邮箱和内存注册表隔离。真实 Windows 浏览器、真实 MDM 和实际网络下载仍须在隔离 Windows 用户与测试核心下验收。
 
 依赖：[GPUI 0.3.0](https://docs.rs/gpui/0.3.0/gpui/) · [上游实现](https://github.com/zed-industries/gpui) · [GPUI Component 1.0](https://docs.rs/gpui-component/1.0.0/gpui_component/)。
 许可沿用仓库 GPL-3.0-or-later；图标由 gpui-kit-assets 提供，分发二进制时请保留依赖的许可声明。

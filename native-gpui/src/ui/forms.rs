@@ -215,6 +215,70 @@ impl Dashboard {
         })
     }
 
+    #[cfg(feature = "edge-handoff")]
+    fn browser_settings(&self, cx: &mut Context<Self>) -> Div {
+        if self.mode == Mode::Owned && cfg!(feature = "standalone-distribution") {
+            col()
+                .gap_2()
+                .child(
+                    Switch::new("browser-takeover-toggle")
+                        .label("启用 Edge / Chrome 下载接管")
+                        .checked(self.draft_browser_takeover)
+                        .disabled(self.submitting || self.closing)
+                        .on_change(cx.listener(|view, checked, _, cx| {
+                            view.draft_browser_takeover = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(hint(
+                    "保存后仅登记浮槎自己的原生宿主，不改动 MDM、浏览器扩展或登录数据。",
+                    cx,
+                ))
+                .child(hint(
+                    format!(
+                        "扩展目录：{}",
+                        crate::browser_integration::Paths::extension_display_path()
+                    ),
+                    cx,
+                ))
+                .child(
+                    Button::new("open-browser-extension")
+                        .small()
+                        .label("打开扩展目录")
+                        .disabled(self.submitting || self.closing)
+                        .on_click(cx.listener(|view, _, _, cx| view.open_browser_extension(cx))),
+                )
+                .child(hint(
+                    "首次使用请在 Edge 或 Chrome 扩展管理页开启开发者模式，加载上述目录中的解压缩扩展，再保存并启用。宿主不可用或核心拒绝时，浏览器会继续下载。",
+                    cx,
+                ))
+                .when(!self.browser_note.is_empty(), |col| {
+                    col.child(hint(self.browser_note.clone(), cx))
+                })
+        } else {
+            col().child(hint(
+                if self.mode == Mode::Owned {
+                    "当前构建未接入独立浏览器接管，不会改动原有扩展。"
+                } else {
+                    "模拟或离线模式不会读取本机扩展联络记录。"
+                },
+                cx,
+            ))
+        }
+    }
+
+    #[cfg(not(feature = "edge-handoff"))]
+    fn browser_settings(&self, cx: &mut Context<Self>) -> Div {
+        col().child(hint(
+            if self.mode == Mode::Owned {
+                "当前构建未接入独立浏览器接管，不会改动原有扩展。"
+            } else {
+                "模拟或离线模式不会读取本机扩展联络记录。"
+            },
+            cx,
+        ))
+    }
+
     pub(super) fn settings_form(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let dark = cx.theme().is_dark();
         let fields = col()
@@ -340,16 +404,7 @@ impl Dashboard {
                 ))
             })
             .when(self.mode != Mode::Live, |el| {
-                el.child(group(
-                    "浏览器接管",
-                    hint(if self.mode == Mode::Owned {
-                        if cfg!(feature = "edge-handoff") {
-                            "可以启用浮槎独立 Edge 扩展，按右键明确发送链接。不替换原有扩展。"
-                        } else { "独立浏览器接管尚未接通，不会改动原有扩展。" }
-                    } else {
-                        "模拟或离线模式不会读取本机扩展联络记录。"
-                    }, cx),
-                ))
+                el.child(group("浏览器接管", self.browser_settings(cx)))
             })
             .child(hint(
                 if self.mode == Mode::Owned {
@@ -482,29 +537,6 @@ impl Dashboard {
                 )
             })
             .when_some(self.issue, |el, issue| el.child(hint(issue.guidance(), cx)));
-        #[cfg(feature = "edge-handoff")]
-        let fields = fields.when(self.mode == Mode::Owned, |el| {
-            let actions = row()
-                .gap_2()
-                .child(
-                    Button::new("load-edge-link")
-                        .small()
-                        .label("从 Edge 读取")
-                        .disabled(self.edge_loading || self.submitting)
-                        .on_click(cx.listener(|v, _, w, cx| v.load_edge_offer(w, cx))),
-                )
-                .when(self.edge_offer.is_some(), |r| {
-                    r.child(
-                        Button::new("discard-edge-link")
-                            .small()
-                            .ghost()
-                            .label("忽略这条")
-                            .disabled(self.edge_loading || self.submitting)
-                            .on_click(cx.listener(|v, _, w, cx| v.discard_edge_offer(w, cx))),
-                    )
-                });
-            el.child(group("Edge 明确交接", actions))
-        });
         let buttons = row().gap_2().child(self.back(cx)).child(
             marine_primary(Button::new("submit"), self.ready(), cx)
                 .debug_selector(|| "submit".to_string())

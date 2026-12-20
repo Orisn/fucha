@@ -127,7 +127,7 @@ try {
         "Complete corresponding source and upstream attribution: https://github.com/Orisn/fucha/tree/$source"
         "Archive: https://github.com/Orisn/fucha/archive/$source.zip"
         'Exact dependency sources: Cargo.lock and native-gpui/Cargo.lock in the corresponding source archive.'
-        'This standalone preview is not signed and does not enable browser integration by default.'
+        'This standalone preview is not signed. Browser takeover is opt-in, embedded in fucha-gpui.exe, and disabled by default.'
     )
     $notices = (New-Item -ItemType Directory -Path (Join-Path $payload 'ThirdParty')).FullName
     $guiMeta = (Cargo-Assert metadata --locked --format-version 1 --filter-platform $target --manifest-path $manifest --features $feature | Out-String) | ConvertFrom-Json

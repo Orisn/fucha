@@ -1,6 +1,7 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; This installer owns precisely its two-binary bootstrap pair and program shortcut.
-; No changes to legacy MDM, the GPUI preview, browsers, preferences or downloads.
+; No changes to legacy MDM, the GPUI preview, browser login data, preferences or downloads.
+; Uninstall removes only Fucha's own opt-in browser registration and embedded extension files.
 #ifndef PreviewVersion
   #error PreviewVersion is required
 #endif
@@ -45,3 +46,6 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{autoprograms}\{#ProductName}"; Filename: "{app}\fucha-gpui.exe"; WorkingDir: "{app}"
+
+[UninstallRun]
+Filename: "{app}\fucha-gpui.exe"; Parameters: "--fucha-uninstall-cleanup"; Flags: runhidden waituntilterminated skipifdoesntexist
