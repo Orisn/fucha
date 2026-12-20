@@ -194,9 +194,9 @@ impl Owned {
     }
     pub fn save_download_settings(&self, default_dir: String) -> Result<DownloadSettings, String> {
         let value = self
-            .exchange(wire::Command::SaveDownloadSettings(wire::DownloadSettings {
-                default_dir,
-            }))
+            .exchange(wire::Command::SaveDownloadSettings(
+                wire::DownloadSettings { default_dir },
+            ))
             .map_err(|e| e.title().to_owned())?;
         if let Some(code) = value.get("code").and_then(|v| v.as_str()) {
             return Err(file_error_message(code)

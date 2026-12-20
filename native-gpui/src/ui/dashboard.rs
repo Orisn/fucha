@@ -615,8 +615,7 @@ impl Dashboard {
                                     .icon(IconName::Folder)
                                     .disabled(!can_open)
                                     .on_click(move |_, _, cx| {
-                                        let _ = open
-                                            .update(cx, |v, cx| v.open_row(id, &ep, cx));
+                                        let _ = open.update(cx, |v, cx| v.open_row(id, &ep, cx));
                                     }),
                             )
                         })
