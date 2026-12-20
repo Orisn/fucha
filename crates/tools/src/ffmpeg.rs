@@ -117,7 +117,7 @@ pub(crate) async fn install_scoped(
             "ffmpeg build for this system (install ffmpeg)".into(),
         ));
     }
-    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
+    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES, &net.proxy)?
         .user_agent(crate::USER_AGENT);
     // The optional owned path is an explicitly direct transaction. No system proxy,
     // chosen executables, browser config or inherited account storage is consulted.

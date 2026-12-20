@@ -243,22 +243,31 @@ pub fn set_proxy(proxy: mdm_engine::Proxy) {
     }
 }
 
+/// The proxy setting each helper run and its own network checks follow.
+pub(crate) fn proxy() -> mdm_engine::Proxy {
+    PROXY.read().unwrap().clone()
+}
+
 /// How the proxy for a helper's run is given to it. A login is never put on the command line,
 /// where other programs can read it (the cookies neither): only in the environment.
 #[derive(Debug, PartialEq, Eq)]
 enum ProxyGiven {
     /// Nothing: yt-dlp keeps doing what it always did (the system's and the environment's).
     Nothing,
+    /// Straight to the site, whatever the system or the environment says: yt-dlp's `--proxy ""`,
+    /// gallery-dl's `proxy-env` off, and no proxy in the environment for anything.
+    Direct,
     /// `--proxy URL`.
     Argument(String),
     /// `HTTP_PROXY` and the like: the address with its login.
     Environment(String),
 }
 
-/// The proxy for `url` under `proxy`, as a helper takes it. `None` proxy and an address the
-/// setting doesn't cover (Manual with its scheme unticked; a script that says DIRECT): nothing,
-/// so the helper does what it did before. A script that gives no usable answer leaves it to the
-/// system's settings, as for a download.
+/// The proxy for `url` under `proxy`, as a helper takes it. `None` ("No proxy/socks") goes
+/// straight to the site, around the system's and environment's proxy; an address the setting
+/// doesn't cover (Manual with its scheme unticked; a script that says DIRECT) leaves the
+/// helper's own default. A script that gives no usable answer leaves it to the system's
+/// settings, as for a download.
 fn proxy_given(proxy: &mdm_engine::Proxy, url: Option<&url::Url>) -> ProxyGiven {
     use mdm_engine::{Proxy, pac};
     let system = |url: Option<&url::Url>| {
@@ -268,7 +277,12 @@ fn proxy_given(proxy: &mdm_engine::Proxy, url: Option<&url::Url>) -> ProxyGiven 
     };
     let plain = |p: Option<String>| p.map_or(ProxyGiven::Nothing, ProxyGiven::Argument);
     match proxy {
-        Proxy::None => ProxyGiven::Nothing,
+        Proxy::None => ProxyGiven::Direct,
+        // Windows' settings alone: with no proxy there, the helper goes straight to the site
+        // too, whatever HTTP_PROXY and the like say.
+        Proxy::System if cfg!(windows) => {
+            system(url).map_or(ProxyGiven::Direct, ProxyGiven::Argument)
+        }
         Proxy::System => plain(system(url)),
         Proxy::Pac { script } => {
             let first = url.and_then(|u| {
@@ -313,24 +327,48 @@ fn proxy_given(proxy: &mdm_engine::Proxy, url: Option<&url::Url>) -> ProxyGiven 
 }
 
 /// Give `helper` the proxy for `url`: returns the arguments to pass (before `--`).
-fn through_proxy(cmd: &mut Command, url: Option<&str>) -> Vec<String> {
+fn through_proxy(cmd: &mut Command, helper: Helper, url: Option<&str>) -> Vec<String> {
     let page = url.and_then(|u| url::Url::parse(u).ok());
-    match proxy_given(&PROXY.read().unwrap(), page.as_ref()) {
+    let proxy = PROXY.read().unwrap().clone();
+    give_proxy(cmd, helper, proxy_given(&proxy, page.as_ref()))
+}
+
+/// The environment variables a helper (and what it starts) reads a proxy from.
+const PROXY_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+/// `given` on `cmd`: the arguments to pass (before `--`), the environment set.
+fn give_proxy(cmd: &mut Command, helper: Helper, given: ProxyGiven) -> Vec<String> {
+    match given {
         ProxyGiven::Nothing => Vec::new(),
         ProxyGiven::Argument(p) => vec!["--proxy".into(), p],
         ProxyGiven::Environment(p) => {
-            for var in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
+            for var in PROXY_VARS {
                 cmd.env(var, &p);
             }
             cmd.env_remove("NO_PROXY").env_remove("no_proxy");
             Vec::new()
+        }
+        // No proxy variable gets through, and `NO_PROXY=*` takes every host around a proxy
+        // still found: the system's, which Python reads from Windows' settings when the
+        // variables are empty, and the variables of what yt-dlp starts.
+        ProxyGiven::Direct => {
+            for var in PROXY_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env("NO_PROXY", "*").env("no_proxy", "*");
+            match helper {
+                // yt-dlp's documented "direct connection" ("Pass in an empty string").
+                Helper::YtDlp => vec!["--proxy".into(), String::new()],
+                // Its own `--proxy ""` leaves the system's proxy in use unless proxy-env is off.
+                Helper::GalleryDl => vec!["-o".into(), "proxy-env=false".into()],
+            }
         }
     }
 }
@@ -376,7 +414,7 @@ fn through_adapter(
 ) -> Result<Vec<String>, ProcError> {
     match route() {
         // No adapter: Options -> Proxy / Socks (#363).
-        mdm_engine::Route::Any => Ok(through_proxy(cmd, url)),
+        mdm_engine::Route::Any => Ok(through_proxy(cmd, helper, url)),
         mdm_engine::Route::Down { label } => Err(mdm_engine::NetError::Down { label }.into()),
         mdm_engine::Route::Bound(_) => {
             let url = relay()?.url();
@@ -1126,9 +1164,16 @@ mod tests {
             .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
     }
 
+    fn env_of(cmd: &Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
     /// #363: Options -> Proxy / Socks reaches yt-dlp: the address on the command line, a login
     /// only in the environment, never as an argument; a manual proxy only for its ticked
-    /// schemes; "no proxy" and a script's DIRECT: nothing added, so yt-dlp's own default stays.
+    /// schemes; "no proxy" goes directly around environment and system proxies, while a
+    /// script's DIRECT leaves yt-dlp's own default.
     #[test]
     fn a_helper_is_given_the_proxy_of_the_settings() {
         use mdm_engine::Proxy;
@@ -1141,8 +1186,9 @@ mod tests {
         let youtube = url::Url::parse("https://www.youtube.com/watch?v=x").unwrap();
         assert_eq!(
             proxy_given(&Proxy::None, Some(&youtube)),
-            ProxyGiven::Nothing
+            ProxyGiven::Direct
         );
+        assert_eq!(proxy_given(&Proxy::None, None), ProxyGiven::Direct);
         assert_eq!(
             proxy_given(&manual(None, true, true), Some(&youtube)),
             ProxyGiven::Argument("http://127.0.0.1:10808".into())
@@ -1205,8 +1251,20 @@ mod tests {
             Some("http://me:secret@127.0.0.1:10808/")
         );
         set_proxy(Proxy::None);
-        let none = args_of(&ytdlp(exe, &[], &["-J".into()], url).unwrap());
-        assert!(!none.iter().any(|a| a == "--proxy"));
+        let direct = ytdlp(exe, &[], &["-J".into()], url).unwrap();
+        let none = args_of(&direct);
+        let at = none.iter().position(|a| a == "--proxy").expect("--proxy");
+        assert_eq!(none[at + 1], "");
+        assert_eq!(env_of(&direct, "HTTPS_PROXY"), Some(None));
+        assert_eq!(env_of(&direct, "NO_PROXY"), Some(Some("*".into())));
+
+        let mut gallery = Command::new("gallery-dl");
+        assert_eq!(
+            give_proxy(&mut gallery, Helper::GalleryDl, ProxyGiven::Direct),
+            ["-o", "proxy-env=false"]
+        );
+        assert_eq!(env_of(&gallery, "HTTPS_PROXY"), Some(None));
+        assert_eq!(env_of(&gallery, "NO_PROXY"), Some(Some("*".into())));
     }
 
     fn yt(chosen: Option<&BrowserCookies>, ours: &[&str]) -> Vec<String> {
@@ -1396,6 +1454,8 @@ mod tests {
                 "--no-update",
                 "--encoding",
                 "utf-8",
+                "--proxy",
+                "",
                 "--",
                 "-https://x/"
             ]

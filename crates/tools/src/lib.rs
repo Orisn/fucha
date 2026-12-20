@@ -284,8 +284,8 @@ pub(crate) async fn install_scoped(
     if !owned_direct && let Some(mine) = chosen::chosen(dir, chosen::Helper::YtDlp) {
         return Ok(mine);
     }
-    let builder =
-        mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?.user_agent(USER_AGENT);
+    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES, &net.proxy)?
+        .user_agent(USER_AGENT);
     // The optional owned path is an explicitly direct transaction. No system proxy,
     // chosen executables, browser config or inherited account storage is consulted.
     let client = if owned_direct {

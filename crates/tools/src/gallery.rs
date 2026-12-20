@@ -156,7 +156,7 @@ pub(crate) async fn install_scoped(
             "build for this system: install gallery-dl with the system's packages (Homebrew, pip) and choose it in Helpers".into(),
         ));
     };
-    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES)?
+    let builder = mdm_engine::net::client_builder(&net.dns, &net.route, RELEASES, &net.proxy)?
         .user_agent(crate::USER_AGENT);
     // The optional owned path is an explicitly direct transaction. No system proxy,
     // chosen executables, browser config or inherited account storage is consulted.
@@ -537,7 +537,15 @@ mod tests {
         };
         assert_eq!(
             args("1.26.9"),
-            ["--sleep", "1", "--ignore-config", "--", "https://x.test/g"]
+            [
+                "--sleep",
+                "1",
+                "--ignore-config",
+                "-o",
+                "proxy-env=false",
+                "--",
+                "https://x.test/g"
+            ]
         );
         assert_eq!(
             args("1.27.1"),
@@ -546,6 +554,8 @@ mod tests {
                 "1",
                 "--ignore-config",
                 "--no-input",
+                "-o",
+                "proxy-env=false",
                 "--",
                 "https://x.test/g"
             ]

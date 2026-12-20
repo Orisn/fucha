@@ -196,13 +196,176 @@ pub fn check_url(route: &Route, url: &url::Url) -> Result<(), NetError> {
     }
 }
 
-/// The system's proxy for `url` (Windows' or macOS' settings, or the environment's
-/// `HTTPS_PROXY`…), as reqwest would use it; None: straight to the server.
+/// The system's proxy for `url`; None: straight to the server.
+///
+/// On Windows, Windows' own settings only (the manual proxy and the addresses it skips), as
+/// browsers and other download managers read them. The `HTTP_PROXY`, `HTTPS_PROXY` and
+/// `ALL_PROXY` variables are left out there: a stale variable must not send the independent
+/// runtime around a direct choice or override Windows' configured proxy. On Linux and macOS,
+/// the environment and the system's settings are read as reqwest does.
 pub fn system_proxy(url: &url::Url) -> Option<String> {
     let uri: http::Uri = url.as_str().parse().ok()?;
-    hyper_util::client::proxy::matcher::Matcher::from_system()
+    system_matcher()
         .intercept(&uri)
         .map(|i| i.uri().to_string())
+}
+
+#[cfg(not(windows))]
+fn system_matcher() -> hyper_util::client::proxy::matcher::Matcher {
+    hyper_util::client::proxy::matcher::Matcher::from_system()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // Read-only registry queries; the engine's other unsafe code is in `crate::sparse` and `crate::disk`.
+fn system_matcher() -> hyper_util::client::proxy::matcher::Matcher {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let subkey = wide(SUBKEY);
+    let string = |name: &str| -> Option<String> {
+        let value = wide(name);
+        let mut bytes = 0u32;
+        let mut kind = 0u32;
+        // SAFETY: both names are NUL-terminated UTF-16 strings and stay alive for the call.
+        // The null data pointer requests only the required byte count into `bytes`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        // SAFETY: `buf` is sized from the previously queried byte count and owns its allocation
+        // for the duration of the call; the registry write cannot exceed `bytes`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let len = (bytes as usize / 2).min(buf.len());
+        let end = buf[..len]
+            .iter()
+            .position(|character| *character == 0)
+            .unwrap_or(len);
+        Some(String::from_utf16_lossy(&buf[..end]))
+    };
+    let dword = |name: &str| -> Option<u32> {
+        let value = wide(name);
+        let mut data = 0u32;
+        let mut bytes = std::mem::size_of::<u32>() as u32;
+        let mut kind = 0u32;
+        // SAFETY: `data` is a live, aligned `u32` and `bytes` describes its full size for this
+        // read-only DWORD query.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                &mut kind,
+                (&mut data as *mut u32).cast(),
+                &mut bytes,
+            )
+        };
+        (status == ERROR_SUCCESS && bytes == std::mem::size_of::<u32>() as u32).then_some(data)
+    };
+    let on = dword("ProxyEnable").is_some_and(|value| value != 0);
+    windows_matcher(
+        on.then(|| string("ProxyServer")).flatten().as_deref(),
+        string("ProxyOverride").as_deref(),
+    )
+}
+
+/// The matcher for Windows' manual proxy: `server` is its `ProxyServer` value (None: off) and
+/// `bypass` its `ProxyOverride`, read like Windows reads them, without the environment.
+#[cfg(any(windows, test))]
+fn windows_matcher(
+    server: Option<&str>,
+    bypass: Option<&str>,
+) -> hyper_util::client::proxy::matcher::Matcher {
+    let builder = hyper_util::client::proxy::matcher::Matcher::builder();
+    let Some(server) = server.map(str::trim).filter(|s| !s.is_empty()) else {
+        return builder.build();
+    };
+    builder
+        .http(server.to_owned())
+        .https(server.to_owned())
+        .no(bypass.map(windows_bypass).unwrap_or_default())
+        .build()
+}
+
+/// Windows' `ProxyOverride` (`a.example;*.b.example;10.*;<local>`) as a `NO_PROXY` list.
+#[cfg(any(windows, test))]
+fn windows_bypass(value: &str) -> String {
+    let cidr = |entry: &str| -> Option<String> {
+        let parts: Vec<&str> = entry.split('.').collect();
+        let wild = parts.iter().position(|p| *p == "*")?;
+        if wild == 0 || wild > 3 || parts[wild..].iter().any(|p| *p != "*") {
+            return None;
+        }
+        let mut octets = [0u8; 4];
+        for (i, part) in parts[..wild].iter().enumerate() {
+            octets[i] = part.parse().ok()?;
+        }
+        let [a, b, c, d] = octets;
+        Some(format!("{a}.{b}.{c}.{d}/{}", wild * 8))
+    };
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| cidr(entry).unwrap_or_else(|| entry.to_owned()))
+        .collect::<Vec<_>>()
+        .join(",")
+        .replace("*.", "")
+}
+
+/// `builder` going through the system's proxy as [`system_proxy`] finds it. On Windows this
+/// prevents reqwest from also taking environment proxy variables.
+pub fn with_system_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(windows)]
+    {
+        builder
+            .no_proxy()
+            .proxy(reqwest::Proxy::custom(system_proxy))
+    }
+    #[cfg(not(windows))]
+    {
+        builder
+    }
+}
+
+/// `builder` for MDM's own requests that do not go through the download engine: under
+/// "No proxy/socks" (`Proxy::None`) there is no proxy, including system and environment
+/// settings; every other mode keeps following the system's proxy as these requests did.
+pub fn own_proxy(builder: reqwest::ClientBuilder, proxy: &crate::Proxy) -> reqwest::ClientBuilder {
+    match proxy {
+        crate::Proxy::None => builder.no_proxy(),
+        _ => with_system_proxy(builder),
+    }
 }
 
 /// `builder` with its connections held to `route`: a reqwest client anywhere in MDM goes through
@@ -247,23 +410,29 @@ pub fn bind_client(
 }
 
 /// A client builder for MDM's own requests to `url`'s server (release lists, the update check),
-/// with the chosen DNS and adapter as downloads have them, and the system's proxy (reqwest's
-/// default). With an adapter chosen, that proxy is looked up now and checked; one on this
-/// computer carries the requests unbound.
+/// with the chosen DNS and adapter as downloads have them. Under "No proxy/socks"
+/// (`Proxy::None`) it has no proxy at all; otherwise it follows the system's proxy. With an
+/// adapter chosen, that proxy is looked up now and checked; one on this computer carries the
+/// requests unbound.
 pub fn client_builder(
     dns: &crate::dns::DnsChoice,
     route: &Route,
     url: &str,
+    proxy: &crate::Proxy,
 ) -> Result<reqwest::ClientBuilder, NetError> {
     let builder = reqwest::Client::builder().dns_resolver(crate::dns::client_resolver(dns, route));
     if route.is_any() {
-        return Ok(builder);
+        return Ok(own_proxy(builder, proxy));
     }
     let url = url::Url::parse(url).map_err(|_| NetError::Down {
         label: route.label().unwrap_or_default().to_owned(),
     })?;
     check_url(route, &url)?;
-    let (builder, local) = match system_proxy(&url) {
+    let system = match proxy {
+        crate::Proxy::None => None,
+        _ => system_proxy(&url),
+    };
+    let (builder, local) = match system {
         Some(p) => {
             let host = url::Url::parse(&p)
                 .ok()
@@ -493,6 +662,42 @@ pub(crate) const CONNECT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows' manual proxy and the addresses it skips, as Windows writes them; nothing when
+    /// proxy use is off.
+    #[test]
+    fn windows_proxy_settings_are_read_as_windows_writes_them() {
+        let goes = |matcher: &hyper_util::client::proxy::matcher::Matcher, url: &str| {
+            matcher
+                .intercept(&url.parse().unwrap())
+                .map(|intercept| intercept.uri().to_string())
+        };
+        let off = windows_matcher(None, Some("*.example"));
+        assert_eq!(goes(&off, "https://files.example.org/a.zip"), None);
+        let on = windows_matcher(
+            Some("127.0.0.1:7890"),
+            Some("*.intranet.example;10.*;192.168.1.*;<local>"),
+        );
+        assert_eq!(
+            goes(&on, "https://files.example.org/a.zip").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        assert_eq!(
+            goes(&on, "http://files.example.org/a.zip").as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        for skipped in [
+            "https://wiki.intranet.example/a",
+            "http://10.1.2.3/a",
+            "http://192.168.1.20/a",
+        ] {
+            assert_eq!(goes(&on, skipped), None, "{skipped}");
+        }
+        assert_eq!(
+            windows_bypass("*.a.example; 10.*;b.example;"),
+            "a.example,10.0.0.0/8,b.example"
+        );
+    }
 
     fn nic(name: &str, v4: &[&str], v6: &[&str], local: &[&str]) -> Adapter {
         Adapter {

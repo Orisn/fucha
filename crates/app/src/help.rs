@@ -182,7 +182,7 @@ async fn latest() -> Result<Found, String> {
     let feed = std::env::var("MDM_UPDATE_FEED").unwrap_or_else(|_| LATEST.to_owned());
     let net = crate::settings::own_net();
     // The chosen DNS and network adapter, as downloads have them (#36, #35).
-    let client = mdm_engine::net::client_builder(&net.dns, &net.route, &feed)
+    let client = mdm_engine::net::client_builder(&net.dns, &net.route, &feed, &net.proxy)
         .map_err(|e| e.to_string())?
         .user_agent(concat!("MisterDownloadManager/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))

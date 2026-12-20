@@ -1247,4 +1247,43 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![2]);
     }
+
+    #[test]
+    fn legacy_mdm_lists_are_neither_read_nor_rewritten_by_the_owned_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let custom = base.join("custom");
+        fs::create_dir(&custom).unwrap();
+        fs::write(custom.join("one.bin"), b"one").unwrap();
+        let profile = Profile::test_owned(&base).unwrap();
+        let rt = runtime();
+        let mut core = super::super::make_core(rt.handle().clone(), profile.downloads.clone());
+        core.items = vec![task(
+            1,
+            "https://example.test/one.bin",
+            &custom,
+            "one.bin",
+            Status::Complete,
+        )];
+        core.next_id = 2;
+        profile.save(&core).unwrap();
+
+        // Standalone stores use their own versioned names, never MDM's lists or backups.
+        let old = br#"{"version":1,"saved_by":"old","downloads":[{"id":99}]}"#;
+        let newer = br#"{"version":2,"saved_by":"new","downloads":[{"id":100}]}"#;
+        let old_path = profile.data.join("downloads.json");
+        let backup_path = profile.data.join("downloads.json.newest.bak");
+        mdm_ipc::private_write(&old_path, old).unwrap();
+        mdm_ipc::private_write(&backup_path, newer).unwrap();
+        drop(profile);
+
+        let reopened = Profile::test_owned(&base).unwrap();
+        let mut restored = super::super::make_core(rt.handle().clone(), reopened.downloads.clone());
+        reopened.restore(&mut restored).unwrap();
+        let ids: Vec<u64> = restored.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![1]);
+        reopened.save(&restored).unwrap();
+        assert_eq!(fs::read(&old_path).unwrap(), old);
+        assert_eq!(fs::read(&backup_path).unwrap(), newer);
+    }
 }
