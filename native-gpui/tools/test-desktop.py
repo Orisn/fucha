@@ -95,7 +95,15 @@ try:
             assert worker.url.startswith(origin), worker.url
             page = context.new_page()
             page.goto(f"http://127.0.0.1:{server.server_port}/")
+            browser_session = context.new_cdp_session(page)
+            browser_session.send("Browser.setDownloadBehavior", {"behavior":"default"})
+            print("worker",worker.url,flush=True)
             page.locator("a").click()
+            page.wait_for_timeout(6000)
+            print("browser",worker.evaluate("async () => [await chrome.action.getBadgeText({}), await chrome.downloads.search({})]"),flush=True)
+            print("paths",[str(p.relative_to(root)) for p in root.rglob("*")][:35],flush=True)
+            print("heartbeat age",time.time()-(box/"worker.heartbeat").stat().st_mtime,flush=True)
+            print("host check",worker.evaluate("""async () => {try {return await chrome.runtime.sendNativeMessage("com.fucha.download_link",{version:2,action:"invalid"})} catch(e){return e.message}}"""),flush=True)
             dest = root/"owned-core-dev-v1"/"downloads"/"handoff.bin"
             wait("Chromium to hidden GUI to Core, byte match",lambda: dest.exists() and dest.read_bytes()==payload)
             records = worker.evaluate("async () => (await chrome.downloads.search({})).map(d => d.state)")
