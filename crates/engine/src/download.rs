@@ -1640,7 +1640,7 @@ async fn run_fresh(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let (dest, _reservation, file) = open_destination(&req.dest, size, &opts, || {
+    let (dest, _held, file) = open_destination(&req.dest, size, &opts, || {
         let cd = header_text(resp.headers(), header::CONTENT_DISPOSITION);
         name_for(cd.as_deref(), &final_url, unlocked.as_ref())
     })
@@ -1713,15 +1713,16 @@ async fn run_fresh(
 }
 
 /// Prepare the destination of a new download of `size` bytes (if known), named `name()` in a
-/// chosen folder: the folder exists, the file fits on the drive, the name is reserved in this
-/// process, and the part file is created (exclusively, for a chosen folder: another program
+/// chosen folder: the folder exists, the file fits on the drive beside the files being written
+/// there already (its [`disk::Promise`], to keep while it is written), the name is reserved in
+/// this process, and the part file is created (exclusively, for a chosen folder: another program
 /// may have taken the name meanwhile) at its full size, and shown to `opts.on_file_created`.
 async fn open_destination(
     dest: &Destination,
     size: Option<u64>,
     opts: &Options,
     name: impl FnOnce() -> String,
-) -> Result<(PathBuf, naming::Reservation, File), Error> {
+) -> Result<(PathBuf, Held, File), Error> {
     // The folder must exist: we create it, but a removed drive or offline share can't be.
     let folder = match dest {
         Destination::File(p) => p.parent().unwrap_or(Path::new("")).to_owned(),
@@ -1733,13 +1734,13 @@ async fn open_destination(
     {
         return Err(Error::PathTooLong(p.clone()));
     }
-    // Will it fit? Refuse now rather than fail half-way (a drive we can't identify is skipped).
-    if let Some(size) = size {
-        // Off the async threads, and bounded: a stale network drive can hang the volume probe.
-        if let Some(volume) = disk::probe(folder).await {
-            disk::check(&volume, size)?;
-        }
-    }
+    // Will it fit, beside the files being written there already (#3228)? Refuse now rather
+    // than fail half-way (a drive we can't identify is skipped). Off the async threads, and
+    // bounded: a stale network drive can hang the volume probe.
+    let promise = match size {
+        Some(size) => disk::promise(folder, size).await?,
+        None => None,
+    };
     let (dest, reservation, file) = match dest {
         Destination::File(p) => {
             let r = naming::reserve(p).ok_or_else(|| Error::InUse(p.clone()))?;
@@ -1788,7 +1789,24 @@ async fn open_destination(
         }
         file.set_len(size)?;
     }
-    Ok((dest, reservation, file))
+    if let Some(p) = &promise {
+        p.part(&naming::part_path(&dest));
+    }
+    Ok((
+        dest,
+        Held {
+            _name: reservation,
+            _space: promise,
+        },
+        file,
+    ))
+}
+
+/// What a new download holds for as long as it is written: its name in this process, and its
+/// share of the drive's free space (#3228).
+struct Held {
+    _name: naming::Reservation,
+    _space: Option<disk::Promise>,
 }
 
 /// The download has its file and is receiving it.
@@ -1838,7 +1856,7 @@ async fn run_fresh_ftp(
         ..Validators::default()
     };
     let stamp = opts.server_time.then_some(facts.modified).flatten();
-    let (dest, _reservation, file) =
+    let (dest, _held, file) =
         open_destination(&req.dest, size, &opts, || naming::file_name(None, &req.url)).await?;
     downloading(shared, &dest, size, ranges);
     let file = Arc::new(file);
