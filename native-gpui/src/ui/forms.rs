@@ -124,9 +124,6 @@ impl Dashboard {
     }
 
     fn dir_field(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        if self.mode == Mode::Owned {
-            return group("保存目录", hint("使用浮槎独立下载目录", cx));
-        }
         group(
             "保存目录",
             row()
@@ -138,7 +135,7 @@ impl Dashboard {
                     window,
                     cx,
                 )))
-                .when(self.mode == Mode::Live, |line| {
+                .when(matches!(self.mode, Mode::Live | Mode::Owned), |line| {
                     line.child(
                         Button::new("choose")
                             .icon(IconName::FolderOpen)
@@ -331,7 +328,7 @@ impl Dashboard {
             .child(self.dir_field(window, cx))
             .child(hint(
                 if self.mode == Mode::Owned {
-                    "独立目录和设置不会改动已安装 MDM 的资料。"
+                    "此默认下载目录由浮槎独立核心保存；添加页可只为下一次下载临时改目录，不会改动旧 MDM 数据。"
                 } else {
                     "仅在原生端新建任务时预填此目录。留空时按下载核心的分类规则保存。"
                 },
@@ -655,13 +652,19 @@ impl Dashboard {
                         v.execute(Command::Act(action, ids.clone()), cx)
                     })),
             );
+        let detail = match (self.mode, action) {
+            (Mode::Owned, Action::Delete) => {
+                "删除与任务身份一致的完成文件及可确认归属的续传数据；替换、链接或无法验证的文件会保留并跳过。此操作不可撤销。"
+            }
+            (Mode::Owned, _) => {
+                "从列表移除任务记录；已完成的下载文件保留，仅清理可确认属于该任务的续传数据。"
+            }
+            (_, Action::Delete) => "同时从磁盘删除文件，此操作不可撤销。",
+            _ => "仅从下载列表移除，磁盘上的文件不会删除。",
+        };
         panel(
             action.label(),
-            if action == Action::Delete {
-                "同时从磁盘删除文件，此操作不可撤销。"
-            } else {
-                "仅从下载列表移除，磁盘上的文件不会删除。"
-            },
+            detail,
             fields,
             buttons,
             &self.status,

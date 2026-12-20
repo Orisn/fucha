@@ -7,8 +7,9 @@ use crate::{
 #[path = "../../standalone-engine/protocol/owned.rs"]
 mod wire;
 pub(crate) use wire::{
-    ArchiveState, MediaAdd, MediaKind, MediaTool, MediaToolsStatus, ProxyMode, QueueMove,
-    QueuePlan, RssRule, RssState, TorrentAdd, TorrentPreview, TorrentSelection, TransferSettings,
+    ArchiveState, DownloadLocation, DownloadSettings, LocationTarget, MediaAdd, MediaKind,
+    MediaTool, MediaToolsStatus, ProxyMode, QueueMove, QueuePlan, RssRule, RssState, TorrentAdd,
+    TorrentPreview, TorrentSelection, TransferSettings,
 };
 
 pub(crate) const OWNED_FIRST_NON_FILE: u64 = wire::TORRENT_FIRST;
@@ -29,6 +30,24 @@ pub(crate) enum MagnetReview {
     Waiting,
     Cancelled,
     Ready(TorrentPreview),
+}
+
+fn file_error_message(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "state-not-saved" => "无法保存浮槎的任务清单，请检查目录权限或磁盘空间",
+        "destination-exists" | "duplicate-path" => "保存位置已有同名任务或文件，请换一个名称",
+        "destination-unavailable" => "保存目录不存在或当前不可用",
+        "unsafe-path" => "保存目录或文件路径不安全，已拒绝操作并保留原文件",
+        "file-changed" => "文件已被替换或修改，已拒绝操作并保留原文件",
+        "file-missing" => "已完成文件不在原位置",
+        "file-unverified" => "无法确认文件或续传数据归属，已保留原文件",
+        "download-not-complete" => "任务尚未完成",
+        "could-not-start" => "没有开始下载，请检查任务状态或已有的续传文件",
+        "task-not-found" => "任务已不在列表中",
+        "unsupported-location" => "该类型的任务暂不支持打开或定位",
+        "download-settings-not-saved" => "无法保存默认下载目录，原设置未改变",
+        _ => return None,
+    })
 }
 
 use std::{
@@ -172,6 +191,37 @@ impl Owned {
             }.into());
         }
         serde_json::from_value(value).map_err(|_| "内置核心返回的传输设置无效".into())
+    }
+    pub fn save_download_settings(&self, default_dir: String) -> Result<DownloadSettings, String> {
+        let value = self
+            .exchange(wire::Command::SaveDownloadSettings(wire::DownloadSettings {
+                default_dir,
+            }))
+            .map_err(|e| e.title().to_owned())?;
+        if let Some(code) = value.get("code").and_then(|v| v.as_str()) {
+            return Err(file_error_message(code)
+                .unwrap_or("无法保存默认下载目录")
+                .into());
+        }
+        serde_json::from_value(value).map_err(|_| "内置核心返回的默认目录无效".into())
+    }
+    pub fn resolve_download(
+        &self,
+        id: u64,
+        target: LocationTarget,
+    ) -> Result<DownloadLocation, String> {
+        let value = self
+            .exchange(wire::Command::ResolveDownload(wire::ResolveDownload {
+                id,
+                target,
+            }))
+            .map_err(|e| e.title().to_owned())?;
+        if let Some(code) = value.get("code").and_then(|v| v.as_str()) {
+            return Err(file_error_message(code)
+                .unwrap_or("内置核心没有验证该文件位置")
+                .into());
+        }
+        serde_json::from_value(value).map_err(|_| "内置核心返回的文件位置无效".into())
     }
     pub fn inspect_torrent(&self, path: String) -> Result<TorrentPreview, String> {
         let value = self
@@ -409,19 +459,19 @@ impl Owned {
     pub fn send(&self, cmd: &Command) -> Result<String, String> {
         use wire::Command as Wire;
         let request = match cmd {
-            Command::Add(a) if a.dir.is_empty() => Wire::Add(wire::Add {
+            Command::Add(a) => Wire::Add(wire::Add {
                 url: a.url.clone(),
                 name: Some(a.name.clone()),
+                dir: a.dir.clone(),
                 category: a.category.clone(),
                 later: a.later,
             }),
-            Command::Add(_) => return Err("内置核心开发模式只保存到浮槎专用目录".into()),
             Command::Act(action, ids) => Wire::Act(wire::Act {
                 verb: match action {
                     crate::model::Action::Start => "start",
                     crate::model::Action::Pause => "pause",
                     crate::model::Action::Remove => "remove",
-                    crate::model::Action::Delete => return Err("此开发模式暂不删除磁盘文件".into()),
+                    crate::model::Action::Delete => "delete",
                 }
                 .into(),
                 ids: ids.clone(),
@@ -433,18 +483,13 @@ impl Owned {
         };
         let value = self.exchange(request).map_err(|e| e.title().to_owned())?;
         if let Some(code) = value.get("code").and_then(|v| v.as_str()) {
-            let text = match code {
-                "state-not-saved" => "无法保存浮槎的任务清单，请检查目录权限或磁盘空间",
-                "destination-exists" | "duplicate-path" => {
-                    "保存位置已有同名任务或文件，请换一个名称"
-                }
-                "could-not-start" => "没有开始下载，请检查任务状态或已有的续传文件",
+            let text = file_error_message(code).unwrap_or_else(|| match code {
                 "ftp-requires-direct" => "浮槎的 FTP/FTPS 目前仅支持直连，未尝试绕过已选代理",
                 "unsupported-url" => "此版本不支持这个下载链接",
                 "unsafe-name" => "文件名不可用，请换一个名称",
                 "list-limit" => "任务清单已满，请先清理部分记录",
                 _ => "内置核心没有执行这项操作",
-            };
+            });
             return Err(text.to_owned());
         }
         let line = value

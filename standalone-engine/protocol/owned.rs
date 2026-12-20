@@ -37,6 +37,9 @@ pub enum Command {
     QueuePlanSave(QueuePlanSave),
     TransferSettings,
     SaveTransferSettings(TransferSettings),
+    DownloadSettings,
+    SaveDownloadSettings(DownloadSettings),
+    ResolveDownload(ResolveDownload),
     TorrentInspect(String),
     TorrentAdd(TorrentAdd),
     TorrentMagnetStart(MagnetRequest),
@@ -65,6 +68,8 @@ pub enum Command {
 pub struct Add {
     pub url: String,
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dir: String,
     pub category: Option<String>,
     pub later: bool,
 }
@@ -73,6 +78,29 @@ pub struct Add {
 pub struct Act {
     pub verb: String,
     pub ids: Vec<u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadSettings {
+    pub default_dir: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationTarget {
+    Open,
+    Reveal,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveDownload {
+    pub id: u64,
+    pub target: LocationTarget,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadLocation {
+    pub path: String,
+    pub directory: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

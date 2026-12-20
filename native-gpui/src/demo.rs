@@ -64,6 +64,7 @@ pub fn fixture() -> List {
         categories,
         speed: 9 * MIB,
         free: Some(72 * MIB * 1024),
+        default_dir: String::new(),
         queues: vec![
             Queue {
                 name: "Main download queue".into(),

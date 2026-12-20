@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #[path = "owned_runtime/archives.rs"]
 mod archives;
+#[path = "owned_runtime/files.rs"]
+mod files;
 #[path = "owned_runtime/media_jobs.rs"]
 mod media_jobs;
 #[path = "owned_runtime/media_tools.rs"]
@@ -30,7 +32,7 @@ use mdm_core::{
 use serde_json::{Value, json};
 use std::{
     io,
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -182,32 +184,25 @@ fn safe_url(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
-fn task_path(downloads: &Path, name: &str) -> Option<PathBuf> {
-    let name = mdm_engine::naming::sanitize(name);
-    let key = name.to_ascii_lowercase();
-    // A task's destination may not be another task's part or resume-state file.
-    if name.is_empty()
-        || name.len() > 180
-        || [".mdm.part", ".mdm.json", ".idmnext.part", ".idmnext.json"]
-            .iter()
-            .any(|suffix| key.ends_with(suffix))
-    {
-        return None;
-    }
-    let mut components = Path::new(&name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Some(downloads.join(name)),
-        _ => None,
-    }
+fn fail_file(error: files::FileError) -> Value {
+    fail(error.code())
+}
+
+fn fail_dir(error: &io::Error) -> Value {
+    let code = match error.kind() {
+        io::ErrorKind::NotFound => "destination-unavailable",
+        io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => "unsafe-path",
+        _ => "destination-unavailable",
+    };
+    fail(code)
 }
 
 fn start(core: &mut Core, scope: Scope, id: u64) -> bool {
     let Some(item) = core.items.iter().find(|i| i.id == id) else {
         return false;
     };
-    if item.dest.parent() != Some(core.downloads.as_path())
-        || core.downloads.canonicalize().ok().as_ref() != Some(&core.downloads)
-        || !scope.permits(&item.url)
+    if !scope.permits(&item.url)
+        || files::validate_task_destination(&item.dest, &item.file_name).is_err()
     {
         return false;
     }
@@ -257,8 +252,33 @@ fn command(core: &mut Core, profile: &Profile, scope: Scope, cmd: Command) -> Va
             apply_transfers(core, &cfg);
             serde_json::to_value(cfg).unwrap_or_else(|_| fail("internal"))
         }
-        Command::Snapshot => serde_json::from_str(&core.list_answer(false, None))
-            .unwrap_or_else(|_| fail("internal")),
+        Command::DownloadSettings if scope.key() == "dev" => profile
+            .load_download_settings()
+            .ok()
+            .and_then(|cfg| serde_json::to_value(cfg).ok())
+            .unwrap_or_else(|| fail("download-settings-unavailable")),
+        Command::SaveDownloadSettings(candidate) if scope.key() == "dev" => {
+            if !candidate.default_dir.trim().is_empty()
+                && let Err(error) = files::canonical_user_dir(&candidate.default_dir, &profile.data)
+            {
+                return fail_dir(&error);
+            }
+            match profile.save_download_settings(&candidate.default_dir) {
+                Ok(settings) => serde_json::to_value(settings).unwrap_or_else(|_| fail("internal")),
+                Err(_) => fail("download-settings-not-saved"),
+            }
+        }
+        Command::Snapshot => {
+            let Ok(settings) = profile.load_download_settings() else {
+                return fail("download-settings-unavailable");
+            };
+            let mut answer: Value = serde_json::from_str(&core.list_answer(false, None))
+                .unwrap_or_else(|_| fail("internal"));
+            if let Some(object) = answer.as_object_mut() {
+                object.insert("default_dir".into(), json!(settings.default_dir));
+            }
+            answer
+        }
         Command::Add(req) => {
             let Some(url) = safe_url(&req.url).filter(|u| scope.permits(u)) else {
                 return fail("unsupported-url");
@@ -275,12 +295,15 @@ fn command(core: &mut Core, profile: &Profile, scope: Scope, cmd: Command) -> Va
                 .as_deref()
                 .filter(|n| !n.is_empty())
                 .unwrap_or(&guessed);
-            let Some(dest) = task_path(&core.downloads, name) else {
+            let dir = match profile.resolve_download_dir(&req.dir) {
+                Ok(dir) => dir,
+                Err(error) => return fail_dir(&error),
+            };
+            let Some(dest) = files::task_path(&dir, name) else {
                 return fail("unsafe-name");
             };
-            if core.items.iter().any(|i| {
-                i.dest.to_string_lossy().to_lowercase() == dest.to_string_lossy().to_lowercase()
-            }) {
+            let key = files::path_key(&dest);
+            if core.items.iter().any(|i| files::path_key(&i.dest) == key) {
                 return fail("duplicate-path");
             }
             let cat = req
@@ -326,8 +349,7 @@ fn command(core: &mut Core, profile: &Profile, scope: Scope, cmd: Command) -> Va
             Value::String("ok".into())
         }
         Command::Act(req) => {
-            // File erasure stays unavailable in this development session.
-            if req.ids.len() > MAX_ROWS || req.verb == "delete" {
+            if req.ids.len() > MAX_ROWS {
                 return fail("unsupported-action");
             }
             let Ok((mut answer, effects)) = core.act(&req.verb, &req.ids) else {
@@ -342,18 +364,108 @@ fn command(core: &mut Core, profile: &Profile, scope: Scope, cmd: Command) -> Va
                             why: "not started".into(),
                         });
                     }
-                    ActEffect::Remove { id, files: false } => {
+                    ActEffect::Remove { id, files: delete } => {
+                        let Some((url, dest, file_name, complete, attempted)) =
+                            core.item(id).map(|i| {
+                                (
+                                    i.url.clone(),
+                                    i.dest.clone(),
+                                    i.file_name.clone(),
+                                    i.status == Status::Complete,
+                                    i.last_try.is_some()
+                                        || i.downloaded > 0
+                                        || i.status == Status::Complete,
+                                )
+                            })
+                        else {
+                            continue;
+                        };
+                        if delete {
+                            if complete && (core.dirty || profile.identity_needs_persist(id)) {
+                                if profile.save(core).is_err() {
+                                    answer.done.retain(|n| *n != id);
+                                    answer.skipped.push(mdm_ipc::api::Skipped {
+                                        id,
+                                        why: "state-not-saved".into(),
+                                    });
+                                    continue;
+                                }
+                                core.dirty = false;
+                                core.last_save = Instant::now();
+                            }
+                            let identity = profile.identity(id);
+                            if let Err(error) = files::delete_files(
+                                &dest,
+                                &file_name,
+                                &url,
+                                complete,
+                                attempted,
+                                identity.as_ref(),
+                            ) {
+                                answer.done.retain(|n| *n != id);
+                                answer.skipped.push(mdm_ipc::api::Skipped {
+                                    id,
+                                    why: error.code().into(),
+                                });
+                                continue;
+                            }
+                        } else {
+                            files::cleanup_sidecars(&dest, &file_name, &url, attempted);
+                        }
+                        profile.forget(id);
                         for q in &mut core.queues {
                             q.items.retain(|n| *n != id);
                         }
                         core.items.retain(|i| i.id != id);
                         core.stopped_by_hand.remove(&id);
+                        core.failures.remove(&id);
                         core.dirty = true;
                     }
                     _ => {}
                 }
             }
             serde_json::to_value(answer).unwrap_or_else(|_| fail("internal"))
+        }
+        Command::ResolveDownload(req) => {
+            if req.id >= wire::TORRENT_FIRST {
+                return fail("unsupported-location");
+            }
+            let Some(complete) = core
+                .items
+                .iter()
+                .find(|item| item.id == req.id)
+                .map(|item| item.status == Status::Complete)
+            else {
+                return fail("task-not-found");
+            };
+            if complete && (core.dirty || profile.identity_needs_persist(req.id)) {
+                if profile.save(core).is_err() {
+                    return fail("state-not-saved");
+                }
+                core.dirty = false;
+                core.last_save = Instant::now();
+            }
+            let Some(item) = core.item(req.id) else {
+                return fail("task-not-found");
+            };
+            let mode = match req.target {
+                wire::LocationTarget::Open => files::LocationMode::Open,
+                wire::LocationTarget::Reveal => files::LocationMode::Reveal,
+            };
+            let identity = profile.identity(req.id);
+            match files::resolve_location(
+                &item.dest,
+                &item.file_name,
+                complete,
+                identity.as_ref(),
+                mode,
+            ) {
+                Ok(location) => json!({
+                    "path": files::display_path(&location.path),
+                    "directory": location.directory,
+                }),
+                Err(error) => fail_file(error),
+            }
         }
         Command::Queue(req) => {
             let Some(at) = core.queues.iter().position(|q| q.name == req.name) else {
@@ -498,9 +610,18 @@ fn run_command(
         }
         _ => {}
     }
-    let read_only = matches!(request, Command::Snapshot | Command::TransferSettings);
-    if matches!(request, Command::SaveTransferSettings(_)) {
-        // This command owns its own durable transaction; do not misreport a queue save as
+    let read_only = matches!(
+        request,
+        Command::Snapshot
+            | Command::TransferSettings
+            | Command::DownloadSettings
+            | Command::ResolveDownload(_)
+    );
+    if matches!(
+        request,
+        Command::SaveTransferSettings(_) | Command::SaveDownloadSettings(_)
+    ) {
+        // These commands own their own durable transaction; do not misreport a queue save as
         // failure of a settings write that already committed.
         return command(core, profile, scope, request);
     }
@@ -853,6 +974,436 @@ mod transfer_tests {
                 ..Default::default()
             })
             .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod owned_file_tests {
+    use super::*;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread::{self, JoinHandle},
+        time::{Duration, Instant},
+    };
+
+    const BODY: usize = 128 * 1024;
+
+    fn body(seed: u8) -> Vec<u8> {
+        (0..BODY)
+            .map(|index| seed.wrapping_add((index % 251) as u8))
+            .collect()
+    }
+
+    struct HttpFixture {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl HttpFixture {
+        fn start() -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let thread = thread::spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = serve(stream);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{path}", self.addr)
+        }
+    }
+
+    impl Drop for HttpFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn serve(mut stream: TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut request = Vec::new();
+        let mut buf = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut buf)?;
+            if read == 0 {
+                return Ok(());
+            }
+            request.extend_from_slice(&buf[..read]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") || request.len() > 16 * 1024 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&request);
+        let mut lines = text.split("\r\n");
+        let Some(line) = lines.next() else {
+            return Ok(());
+        };
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("/");
+        if method != "GET" && method != "HEAD" {
+            stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            return Ok(());
+        }
+        let range = lines.find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("range")
+                .then(|| value.trim().to_owned())
+        });
+        let payload = if path == "/default-task.bin" {
+            body(17)
+        } else if path == "/oneoff-task.bin" || path == "/queued-task.bin" {
+            body(43)
+        } else {
+            stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+            return Ok(());
+        };
+        let total = payload.len();
+        let (status, start, end) = if let Some(range) = range {
+            let Some(spec) = range.strip_prefix("bytes=") else {
+                stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            };
+            let Some((start, end)) = spec.split_once('-') else {
+                stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            };
+            let start = start.parse::<usize>().unwrap_or(0);
+            let end = end
+                .parse::<usize>()
+                .unwrap_or(total.saturating_sub(1))
+                .min(total.saturating_sub(1));
+            if start >= total || start > end {
+                stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            ("206 Partial Content", start, end)
+        } else {
+            ("200 OK", 0, total.saturating_sub(1))
+        };
+        let length = end - start + 1;
+        let mut headers = format!(
+            "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nETag: \"owned-fixture-v1\"\r\nConnection: close\r\n"
+        );
+        if status.starts_with("206") {
+            headers.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+        }
+        headers.push_str("\r\n");
+        stream.write_all(headers.as_bytes())?;
+        if method == "GET" {
+            stream.write_all(&payload[start..=end])?;
+        }
+        Ok(())
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn add(
+        core: &mut Core,
+        profile: &Profile,
+        url: &str,
+        name: &str,
+        dir: &str,
+        later: bool,
+    ) -> Value {
+        let mut torrent = None;
+        let mut media = None;
+        run_command(
+            core,
+            profile,
+            Scope::Owned,
+            &mut torrent,
+            &mut media,
+            Command::Add(wire::Add {
+                url: url.into(),
+                name: Some(name.into()),
+                dir: dir.into(),
+                category: None,
+                later,
+            }),
+        )
+    }
+
+    fn act(core: &mut Core, profile: &Profile, verb: &str, ids: Vec<u64>) -> Value {
+        let mut torrent = None;
+        let mut media = None;
+        run_command(
+            core,
+            profile,
+            Scope::Owned,
+            &mut torrent,
+            &mut media,
+            Command::Act(wire::Act {
+                verb: verb.into(),
+                ids,
+            }),
+        )
+    }
+
+    fn resolve(core: &mut Core, profile: &Profile, id: u64, target: wire::LocationTarget) -> Value {
+        let mut torrent = None;
+        let mut media = None;
+        run_command(
+            core,
+            profile,
+            Scope::Owned,
+            &mut torrent,
+            &mut media,
+            Command::ResolveDownload(wire::ResolveDownload { id, target }),
+        )
+    }
+
+    fn wait_complete(core: &mut Core, ids: &[u64]) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            core.poll_items();
+            let done = ids.iter().all(|id| {
+                core.item(*id)
+                    .is_some_and(|item| item.status == Status::Complete)
+            });
+            if done {
+                return;
+            }
+            if let Some(item) = core
+                .items
+                .iter()
+                .find(|item| ids.contains(&item.id) && item.status == Status::Error)
+            {
+                panic!("fixture task {} failed: {:?}", item.id, item.error);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture download timed out: {:?}",
+                core.items
+                    .iter()
+                    .map(|item| (item.id, item.status, item.downloaded, item.error.clone()))
+                    .collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn item_dest(core: &Core, id: u64) -> PathBuf {
+        core.items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .dest
+            .clone()
+    }
+
+    #[test]
+    fn isolated_http_custom_dirs_restart_locate_and_safe_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let custom_default = base.join("custom default");
+        let oneoff = base.join("one off");
+        fs::create_dir_all(&custom_default).unwrap();
+        fs::create_dir_all(&oneoff).unwrap();
+        let fixture = HttpFixture::start();
+        let rt = runtime();
+
+        let profile = Profile::test_owned(&base).unwrap();
+        let mut core = make_core(rt.handle().clone(), profile.downloads.clone());
+        apply_transfers(&mut core, &TransferSettings::default());
+        profile.restore(&mut core).unwrap();
+
+        let mut torrent = None;
+        let mut media = None;
+        let saved = run_command(
+            &mut core,
+            &profile,
+            Scope::Owned,
+            &mut torrent,
+            &mut media,
+            Command::SaveDownloadSettings(wire::DownloadSettings {
+                default_dir: custom_default.to_string_lossy().into_owned(),
+            }),
+        );
+        assert_eq!(
+            saved,
+            json!({"default_dir": files::display_path(&custom_default)})
+        );
+
+        assert_eq!(
+            add(
+                &mut core,
+                &profile,
+                &fixture.url("/default-task.bin"),
+                "default-task.bin",
+                "",
+                false,
+            ),
+            json!("ok")
+        );
+        assert_eq!(
+            add(
+                &mut core,
+                &profile,
+                &fixture.url("/oneoff-task.bin"),
+                "oneoff-task.bin",
+                &oneoff.to_string_lossy(),
+                false,
+            ),
+            json!("ok")
+        );
+        assert_eq!(
+            add(
+                &mut core,
+                &profile,
+                &fixture.url("/queued-task.bin"),
+                "queued-task.bin",
+                &oneoff.to_string_lossy(),
+                true,
+            ),
+            json!("ok")
+        );
+        assert_eq!(
+            files::path_key(&item_dest(&core, 1)),
+            files::path_key(&custom_default.join("default-task.bin"))
+        );
+        assert_eq!(
+            files::path_key(&item_dest(&core, 2)),
+            files::path_key(&oneoff.join("oneoff-task.bin"))
+        );
+        assert_eq!(
+            files::path_key(&item_dest(&core, 3)),
+            files::path_key(&oneoff.join("queued-task.bin"))
+        );
+
+        wait_complete(&mut core, &[1, 2]);
+        profile.save(&core).unwrap();
+        core.dirty = false;
+        let default_id = profile.identity(1).expect("default file identity");
+        let oneoff_id = profile.identity(2).expect("one-off file identity");
+        assert_eq!(
+            fs::read(&custom_default.join("default-task.bin")).unwrap(),
+            body(17)
+        );
+        assert_eq!(fs::read(&oneoff.join("oneoff-task.bin")).unwrap(), body(43));
+
+        drop(profile);
+        let reopened = Profile::test_owned(&base).unwrap();
+        let mut restored = make_core(rt.handle().clone(), reopened.downloads.clone());
+        apply_transfers(&mut restored, &TransferSettings::default());
+        reopened.restore(&mut restored).unwrap();
+        assert_eq!(
+            files::path_key(&reopened.resolve_download_dir("").unwrap()),
+            files::path_key(&custom_default)
+        );
+        assert_eq!(reopened.identity(1), Some(default_id.clone()));
+        assert_eq!(reopened.identity(2), Some(oneoff_id));
+        assert_eq!(
+            files::path_key(&item_dest(&restored, 1)),
+            files::path_key(&custom_default.join("default-task.bin"))
+        );
+        assert_eq!(
+            files::path_key(&item_dest(&restored, 2)),
+            files::path_key(&oneoff.join("oneoff-task.bin"))
+        );
+        assert_eq!(
+            files::path_key(&item_dest(&restored, 3)),
+            files::path_key(&oneoff.join("queued-task.bin"))
+        );
+        assert_eq!(restored.item(3).unwrap().status, Status::Queued);
+        assert!(restored.item(3).unwrap().last_try.is_none());
+
+        let open = resolve(&mut restored, &reopened, 1, wire::LocationTarget::Open);
+        assert_eq!(
+            files::path_key(Path::new(open["path"].as_str().unwrap())),
+            files::path_key(&custom_default.join("default-task.bin"))
+        );
+        assert_eq!(open["directory"], false);
+        let reveal = resolve(&mut restored, &reopened, 2, wire::LocationTarget::Reveal);
+        assert_eq!(
+            files::path_key(Path::new(reveal["path"].as_str().unwrap())),
+            files::path_key(&oneoff.join("oneoff-task.bin"))
+        );
+        assert_eq!(reveal["directory"], false);
+
+        // A queued task never started this session owns no sidecars, even in a custom
+        // folder. Same-named ordinary files must survive removing its record.
+        let queued_part = mdm_engine::naming::part_path(&oneoff.join("queued-task.bin"));
+        let queued_state = mdm_engine::state::state_path(&oneoff.join("queued-task.bin"));
+        fs::write(&queued_part, b"ordinary part").unwrap();
+        fs::write(&queued_state, b"ordinary state").unwrap();
+        let removed = act(&mut restored, &reopened, "remove", vec![3]);
+        assert_eq!(removed, json!({"done":[3],"skipped":[]}));
+        assert_eq!(queued_part.exists(), true);
+        assert_eq!(queued_state.exists(), true);
+        assert!(restored.item(3).is_none());
+
+        // Completed, verified default-directory file is deleted.
+        let deleted = act(&mut restored, &reopened, "delete", vec![1]);
+        assert_eq!(deleted, json!({"done":[1],"skipped":[]}));
+        assert!(!custom_default.join("default-task.bin").exists());
+        assert!(restored.item(1).is_none());
+
+        // Replacing the one-off task's file prevents deletion and preserves both the record and
+        // the replacement. Restoring the original inode lets the verified delete proceed.
+        let oneoff_file = oneoff.join("oneoff-task.bin");
+        let kept = oneoff.join("original-kept.bin");
+        fs::rename(&oneoff_file, &kept).unwrap();
+        fs::write(&oneoff_file, vec![b'X'; BODY]).unwrap();
+        let refused = act(&mut restored, &reopened, "delete", vec![2]);
+        assert_eq!(
+            refused,
+            json!({"done":[],"skipped":[{"id":2,"why":"file-changed"}]})
+        );
+        assert_eq!(fs::read(&oneoff_file).unwrap(), vec![b'X'; BODY]);
+        assert!(restored.item(2).is_some());
+        fs::remove_file(&oneoff_file).unwrap();
+        fs::rename(&kept, &oneoff_file).unwrap();
+        let deleted = act(&mut restored, &reopened, "delete", vec![2]);
+        assert_eq!(deleted, json!({"done":[2],"skipped":[]}));
+        assert!(!oneoff_file.exists());
+
+        drop(reopened);
+        let final_profile = Profile::test_owned(&base).unwrap();
+        let mut final_core = make_core(rt.handle().clone(), final_profile.downloads.clone());
+        final_profile.restore(&mut final_core).unwrap();
+        assert!(final_core.items.is_empty());
+        assert_eq!(
+            files::path_key(&final_profile.resolve_download_dir("").unwrap()),
+            files::path_key(&custom_default)
         );
     }
 }

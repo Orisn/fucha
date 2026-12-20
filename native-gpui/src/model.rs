@@ -38,6 +38,8 @@ pub struct List {
     pub categories: Vec<Category>,
     #[serde(default)]
     pub queues: Vec<Queue>,
+    #[serde(default)]
+    pub default_dir: String,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -359,12 +361,22 @@ pub struct Skipped {
 impl Done {
     pub fn describe(&self) -> String {
         if let Some(item) = self.skipped.first() {
+            let why = match item.why.as_str() {
+                "state-not-saved" => "无法保存任务清单，未执行删除",
+                "destination-unavailable" => "保存目录当前不可用，文件保持原样",
+                "unsafe-path" => "路径或文件类型不安全，已拒绝操作并保留文件",
+                "file-changed" => "文件已被替换或修改，已拒绝操作并保留文件",
+                "file-missing" => "找不到已完成的文件",
+                "file-unverified" => "无法确认文件或续传数据归属，已保留",
+                "download-not-complete" => "任务尚未完成",
+                other => other,
+            };
             format!(
                 "已处理 {} 项，跳过 {} 项 · #{} {}",
                 self.done.len(),
                 self.skipped.len(),
                 item.id,
-                item.why
+                why
             )
         } else {
             format!("已处理 {} 项", self.done.len())

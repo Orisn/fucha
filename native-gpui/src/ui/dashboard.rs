@@ -578,25 +578,48 @@ impl Dashboard {
                     let data = owner
                         .read_with(cx, |v, _| {
                             let task = v.list.downloads.iter().find(|task| task.id == id)?;
+                            let ordinary = id < OWNED_FIRST_NON_FILE;
+                            let owned = v.mode == Mode::Owned;
                             Some((
-                                v.mode == Mode::Live && Path::new(&task.path).is_absolute(),
+                                owned,
+                                owned && ordinary && task.status == Status::Complete,
+                                if owned {
+                                    ordinary
+                                } else {
+                                    v.mode == Mode::Live && Path::new(&task.path).is_absolute()
+                                },
                                 task.status,
                                 v.endpoint.clone(),
-                                v.mode == Mode::Owned
-                                    && id < OWNED_FIRST_NON_FILE
+                                owned
+                                    && ordinary
                                     && task.status == Status::Complete
                                     && super::archives::supported_name(&task.file),
                             ))
                         })
                         .ok()
                         .flatten();
-                    let Some((can_reveal, status, endpoint, can_extract)) = data else {
+                    let Some((owned, can_open, can_reveal, status, endpoint, can_extract)) = data
+                    else {
                         return menu.label("此任务已不在列表中");
                     };
+                    let open = owner.clone();
                     let reveal = owner.clone();
                     let extraction = owner.clone();
                     let ep = endpoint.clone();
                     let menu = menu
+                        .when(owned, |menu| {
+                            let open = open.clone();
+                            let ep = ep.clone();
+                            menu.item(
+                                PopupMenuItem::new("打开文件")
+                                    .icon(IconName::Folder)
+                                    .disabled(!can_open)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = open
+                                            .update(cx, |v, cx| v.open_row(id, &ep, cx));
+                                    }),
+                            )
+                        })
                         .item(
                             PopupMenuItem::new("在文件夹中显示")
                                 .icon(IconName::FolderOpen)
@@ -754,7 +777,17 @@ impl Dashboard {
         );
     }
 
+    fn open_row(&mut self, id: u64, expected: &Option<Arc<Control>>, cx: &mut Context<Self>) {
+        if self.mode == Mode::Owned {
+            self.locate_owned(id, expected, LocationTarget::Open, cx);
+        }
+    }
+
     fn reveal_row(&mut self, id: u64, expected: &Option<Arc<Control>>, cx: &mut Context<Self>) {
+        if self.mode == Mode::Owned {
+            self.locate_owned(id, expected, LocationTarget::Reveal, cx);
+            return;
+        }
         if !self.ready()
             || self.mode != Mode::Live
             || self.endpoint != *expected
@@ -767,5 +800,60 @@ impl Dashboard {
         {
             cx.reveal_path(Path::new(&task.path));
         }
+    }
+
+    fn locate_owned(
+        &mut self,
+        id: u64,
+        expected: &Option<Arc<Control>>,
+        target: LocationTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ready()
+            || self.mode != Mode::Owned
+            || self.endpoint != *expected
+            || !matches!(self.page, Page::List)
+        {
+            return;
+        }
+        let Some(client) = self.owned.clone() else {
+            self.status = "内置核心尚未启动".into();
+            cx.notify();
+            return;
+        };
+        self.submitting = true;
+        self.status = "正在确认文件位置…".into();
+        cx.notify();
+        let task = cx.background_spawn(async move { client.resolve_download(id, target) });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.submitting = false;
+                match result {
+                    Ok(location) => {
+                        let path = PathBuf::from(&location.path);
+                        if !path.is_absolute() {
+                            view.status = "内置核心返回的文件位置无效".into();
+                        } else if location.directory {
+                            cx.open_with_system(&path);
+                            view.status = "已打开下载目录".into();
+                        } else if target == LocationTarget::Open {
+                            cx.open_with_system(&path);
+                            view.status = "已打开文件".into();
+                        } else {
+                            if cfg!(test) {
+                                cx.open_with_system(&path);
+                            } else {
+                                cx.reveal_path(&path);
+                            }
+                            view.status = "已在文件夹中显示".into();
+                        }
+                    }
+                    Err(error) => view.status = error,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
