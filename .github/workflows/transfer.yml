@@ -20,7 +20,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           github-token: ${{ github.token }}
-          run-id: 50645593563
+          run-id: 50646203294
           name: standalone-windows-x64
           path: dist
       - name: Verify candidate identity and run real download
@@ -38,7 +38,7 @@ jobs:
       - name: HTTP resume and public HTTPS
         if: matrix.suite == 'transfer'
         run: |
-          python native-gpui/tools/test-standalone-download.py app/fucha-owned-runtime.exe b2fc49c77b4d359a47d1717bcb18e3527ac1e399
+          python native-gpui/tools/test-standalone-download.py app/fucha-owned-runtime.exe 89def60c8d0c1c259e4a6604fb5c22b121d84007
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python native-gpui/tools/test-public-https.py app/fucha-owned-runtime.exe
           exit $LASTEXITCODE
