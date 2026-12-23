@@ -19,6 +19,7 @@ pub struct DesktopState {
     exit_requested: AtomicBool,
     shutdown_started: AtomicBool,
     hidden: AtomicBool,
+    browser_only: AtomicBool,
 }
 
 impl DesktopState {
@@ -44,6 +45,13 @@ impl DesktopState {
 
     pub fn exit_requested(&self) -> bool {
         self.exit_requested.load(Ordering::Acquire)
+    }
+
+    pub fn is_browser_only(&self) -> bool {
+        self.browser_only.load(Ordering::Acquire)
+    }
+    pub fn set_browser_only(&self, value: bool) {
+        self.browser_only.store(value, Ordering::Release);
     }
 
     pub fn set_hidden(&self, value: bool) {

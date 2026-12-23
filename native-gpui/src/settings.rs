@@ -12,6 +12,9 @@ pub struct Preferences {
     pub auto_update: bool,
     #[serde(default)]
     pub browser_takeover: bool,
+    /// Legacy opt-ins covered an already running window only; absence never enables cold wake.
+    #[serde(default)]
+    pub browser_wake_on_download: bool,
     #[serde(default)]
     pub background_keep_alive: bool,
     #[serde(default)]
@@ -30,6 +33,7 @@ impl Default for Preferences {
             reduced_motion: false,
             auto_update: true,
             browser_takeover: false,
+            browser_wake_on_download: false,
             background_keep_alive: false,
             startup: false,
         }
@@ -58,6 +62,10 @@ fn read_preferences(owned: bool) -> Result<Preferences, String> {
 }
 
 impl Preferences {
+    pub fn browser_wake_allowed(&self) -> bool {
+        self.browser_takeover && self.browser_wake_on_download
+    }
+
     pub fn load() -> Result<Self, String> {
         let prefs = read_preferences(false)?;
         crate::model::check_dir(&prefs.directory)?;
@@ -126,6 +134,12 @@ mod tests {
         )
         .unwrap();
         assert!(explicit.browser_takeover);
+        assert!(!explicit.browser_wake_allowed());
+        let mut chosen = explicit.clone();
+        chosen.browser_wake_on_download = true;
+        assert!(chosen.browser_wake_allowed());
+        chosen.browser_takeover = false;
+        assert!(!chosen.browser_wake_allowed());
         assert!(explicit.background_keep_alive);
         assert!(explicit.startup);
     }

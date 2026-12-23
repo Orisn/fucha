@@ -20,6 +20,7 @@ const VERIFY: &str = "--fucha-verify-standalone-pair";
 const PROBE: &str = "--fucha-probe-installed-pair";
 const DEFERRED: &str = "--fucha-start-after-update";
 pub const STARTUP_FLAG: &str = "--fucha-startup";
+pub const BROWSER_WAKE_FLAG: &str = "--fucha-browser-wake";
 const RESTORE_FILE: &str = "restore.request";
 
 pub fn version() -> Result<Version, String> {
@@ -46,7 +47,11 @@ fn expected(path: &Path) -> Result<pairs::Pair, String> {
 #[derive(Debug)]
 pub enum Startup {
     AlreadyForwarded,
-    Primary { guard: pairs::Lock, startup: bool },
+    Primary {
+        guard: pairs::Lock,
+        startup: bool,
+        browser_wake: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +93,10 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
     if deferred {
         args.clear();
     }
+    let browser_wake = !deferred && args.as_slice() == [BROWSER_WAKE_FLAG];
+    if browser_wake {
+        args.clear();
+    }
     let startup_requested = !deferred && strip_startup_flag(args);
     let install = pairs::Install::locate(&current).map_err(|e| e.to_string())?;
     let selected = install
@@ -99,7 +108,9 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
             return Err("这份待确认程序已不是选定的浮槎版本".into());
         }
         let mut command = start_command(&selected);
-        if startup_requested {
+        if browser_wake {
+            command.arg(BROWSER_WAKE_FLAG);
+        } else if startup_requested {
             command.arg(STARTUP_FLAG);
         }
         command.args(args).spawn().map_err(|e| e.to_string())?;
@@ -118,13 +129,15 @@ pub fn startup(args: &mut Vec<String>) -> Result<Startup, String> {
                 return Ok(Startup::Primary {
                     guard,
                     startup: startup_requested,
+                    browser_wake,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(75));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && !deferred => {
-                if existing_instance_action(startup_requested) == ExistingInstance::RequestRestore
+                if existing_instance_action(startup_requested || browser_wake)
+                    == ExistingInstance::RequestRestore
                     && let Err(error) = write_restore_request_at(&product_dir)
                 {
                     eprintln!("Fucha could not request existing window restore: {error}");
@@ -206,6 +219,25 @@ pub fn activate(staged: &Path, release: &Release, owned: &Owned) -> Result<(), S
         return Err(format!("独立版更新未安装：{error}"));
     }
     Ok(())
+}
+
+/// Triggered only after the permitted native request is validated and queued. Use the
+/// verified installed executable, never the URL, a user-supplied command or a Run key.
+#[cfg(windows)]
+pub fn wake_for_browser() -> io::Result<bool> {
+    let gui_lock = private_product_dir()
+        .map_err(io::Error::other)?
+        .join("standalone-gui.lock");
+    match pairs::lock_file(&gui_lock) {
+        Ok(guard) => drop(guard),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false), // already open
+        Err(e) => return Err(e),
+    }
+    let current = std::env::current_exe()?;
+    // startup() in the child revalidates the pair and routes to the selected version.
+    // It also checks the actual permission and saved opt-in again before starting the core.
+    start_command(&current).arg(BROWSER_WAKE_FLAG).spawn()?;
+    Ok(true)
 }
 
 fn start_command(exe: &Path) -> Command {

@@ -7,9 +7,15 @@ const api = globalThis.chrome;
 const HOST = "com.fucha.download_link";
 const VERSION = 2;
 const MENU_ID = "offer-link-to-fucha";
-// The native host itself times out within ~14 seconds (heartbeat + receipt + lock grace). Wait a
-// little longer here so a slow but valid host decision still wins; a hung host falls back cleanly.
-const HOST_TIMEOUT_MS = 15000;
+// Includes bounded native admission, one cold start, receipt and cancellation grace.
+const HOST_TIMEOUT_MS = 27000;
+const offersByDownloadId = new Map();
+const FALLBACK = Object.freeze({
+  unavailable: "浮槎未就绪或未允许后台唤起；下载继续由浏览器完成",
+  refused: "浮槎未接受此下载；下载继续由浏览器完成",
+  host_error: "浏览器未能连接浮槎宿主；下载继续由浏览器完成",
+  timeout: "等待浮槎超时；下载继续由浏览器完成"
+});
 const action = api.action;
 
 function safeUrl(raw) {
@@ -49,7 +55,7 @@ function showStatus(accepted, reason = "") {
     Promise.resolve(action.setBadgeText?.({ text: accepted ? "OK" : "!" })).catch(() => {});
     Promise.resolve(action.setTitle?.({
       title: accepted
-        ? "已交给浮槎，浏览器下载已取消"
+        ? (reason || "已交给浮槎")
         : reason || "未接管；下载继续由浏览器完成",
     })).catch(() => {});
   } catch {
@@ -66,40 +72,33 @@ function sendOffer(url, filename) {
       clearTimeout(timer);
       resolve(accepted);
     };
-    const timer = setTimeout(() => finish(false), HOST_TIMEOUT_MS);
+    const timer = setTimeout(() => finish("timeout"), HOST_TIMEOUT_MS);
     const message = { version: VERSION, action: "download", url };
     if (filename) message.filename = filename;
     try {
       api.runtime.sendNativeMessage(HOST, message, (reply) => {
         const error = api.runtime.lastError;
-        finish(!error && reply?.version === VERSION && reply.ok === true);
+        if (error || reply?.version !== VERSION) finish("host_error");
+        else if (reply.ok === true && reply.result === "accepted") finish("accepted");
+        else finish(reply.result === "refused" ? "refused" : "unavailable");
       });
     } catch {
-      finish(false);
+      finish("host_error");
     }
   });
 }
 
-function cancelAcceptedDownload(id, done) {
-  let completed = false;
-  const finish = () => {
-    if (completed) return;
-    completed = true;
-    done();
-  };
+function cancelAcceptedDownload(id) {
   try {
     api.downloads.cancel(id, () => {
       const error = api.runtime.lastError;
       if (error) {
-        // The browser kept the download. Never erase it, and let onDeterminingFilename fall back
-        // to the browser's own filename so the user still receives the file.
+        // The browser kept the download. Never erase its history entry on failure.
         showStatus(false, "浏览器取消下载失败；下载继续由浏览器完成");
-        finish();
         return;
       }
-      // The core accepted and the browser cancelled. Resolve onDeterminingFilename exactly once
-      // before erasing the cancelled entry so the pending callback is never orphaned.
-      finish();
+      showStatus(true, "已交给浮槎，浏览器下载已取消");
+      // Remove only the cancelled history entry.
       try {
         api.downloads.erase({ id }, () => {
           // Read lastError so Chrome does not log an unchecked runtime error.
@@ -111,7 +110,6 @@ function cancelAcceptedDownload(id, done) {
     });
   } catch {
     showStatus(false, "浏览器取消下载失败；下载继续由浏览器完成");
-    finish();
   }
 }
 
@@ -140,29 +138,38 @@ api.downloads.onDeterminingFilename.addListener((item, suggest) => {
     }
   };
   const url = safeUrl(item.finalUrl || item.url);
-  if (!url || item.incognito || item.state === "complete") {
+  if (!url || item.incognito || item.paused || item.state !== "in_progress" || !Number.isInteger(item.id)) {
     suggestOnce();
     return false;
   }
+  const pending = offersByDownloadId.get(item.id);
+  if (pending) {
+    pending.add(suggestOnce);
+    return true;
+  }
+  const callbacks = new Set([suggestOnce]);
+  offersByDownloadId.set(item.id, callbacks);
+  const releaseFilename = () => {
+    offersByDownloadId.delete(item.id);
+    for (const callback of callbacks) callback();
+  };
   const filename = safeFilename(item, url);
-  sendOffer(url, filename).then((accepted) => {
-    if (!accepted) {
-      suggestOnce();
-      showStatus(false);
-      return;
-    }
-    showStatus(true);
-    cancelAcceptedDownload(item.id, suggestOnce);
+  sendOffer(url, filename).then((result) => {
+    // Complete all filename callbacks while the download ID is still valid.
+    releaseFilename();
+    if (result === "accepted") cancelAcceptedDownload(item.id);
+    else showStatus(false, FALLBACK[result]);
   }).catch(() => {
-    suggestOnce();
-    showStatus(false, "浮槎暂不可用；下载继续由浏览器完成");
+    releaseFilename();
+    showStatus(false, FALLBACK.unavailable);
   });
   return true;
 });
 
-api.contextMenus.onClicked.addListener((info) => {
+api.contextMenus.onClicked.addListener((info, tab) => {
+  if (tab?.incognito) return;
   if (info.menuItemId !== MENU_ID) return;
   const url = safeUrl(info.linkUrl);
   if (!url) return;
-  sendOffer(url, "").then((accepted) => showStatus(accepted));
+  sendOffer(url, "").then((result) => showStatus(result === "accepted", FALLBACK[result]));
 });

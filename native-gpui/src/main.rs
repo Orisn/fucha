@@ -72,7 +72,7 @@ fn main() {
         }
     }
     #[cfg(feature = "standalone-distribution")]
-    let (args, _standalone_instance, startup_requested) = {
+    let (args, _standalone_instance, startup_requested, browser_wake) = {
         let mut args = args;
         let action = standalone_distribution::startup(&mut args).unwrap_or_else(|hint| {
             eprintln!("{hint}");
@@ -80,11 +80,15 @@ fn main() {
         });
         match action {
             standalone_distribution::Startup::AlreadyForwarded => return,
-            standalone_distribution::Startup::Primary { guard, startup } => (args, guard, startup),
+            standalone_distribution::Startup::Primary {
+                guard,
+                startup,
+                browser_wake,
+            } => (args, guard, startup, browser_wake),
         }
     };
     #[cfg(not(feature = "standalone-distribution"))]
-    let startup_requested = false;
+    let (startup_requested, browser_wake) = (false, false);
     let mode = Mode::parse(&args).unwrap_or_else(|hint| {
         eprintln!("{hint}");
         std::process::exit(2);
@@ -92,7 +96,8 @@ fn main() {
     if mode != Mode::Owned && !cfg!(feature = "standalone") {
         updater::cleanup_after_update();
     }
-    let (prefs, notice) = match mode {
+    #[allow(unused_mut)]
+    let (prefs, mut notice) = match mode {
         _ if mode == Mode::Owned || cfg!(feature = "standalone-distribution") => {
             match Preferences::load_owned() {
                 Ok(prefs) => (prefs, String::new()),
@@ -117,6 +122,24 @@ fn main() {
             String::new(),
         ),
     };
+    #[cfg(all(windows, feature = "standalone-distribution"))]
+    {
+        if browser_wake
+            && (!prefs.browser_wake_allowed()
+                || !edge_inbox::Inbox::user().is_ok_and(|i| i.has_requests().unwrap_or(false)))
+        {
+            return;
+        }
+        // No registration changes during wake. On an ordinary launch, replace only our
+        // own payload/manifest so an in-app update from the old stable bootstrap works.
+        if mode == Mode::Owned
+            && prefs.browser_takeover
+            && !browser_wake
+            && let Err(e) = browser_integration::refresh_owned_installation()
+        {
+            notice = format!("浏览器组件未更新：{e}");
+        }
+    }
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
@@ -144,7 +167,14 @@ fn main() {
             };
             #[cfg(not(all(target_os = "windows", feature = "standalone-distribution")))]
             let tray_ready = false;
-            let hide_on_start = startup_requested && tray_ready;
+            // A browser offer must never bring a window to the foreground. If no tray
+            // is available, fall back instead of creating an invisible, uncontrollable session.
+            if browser_wake && !tray_ready {
+                cx.quit();
+                return;
+            }
+            let hide_on_start = browser_wake || (startup_requested && tray_ready);
+            desktop.set_browser_only(browser_wake);
             desktop.set_background_keep_alive(prefs.background_keep_alive);
             desktop.set_hidden(hide_on_start);
             #[cfg(all(target_os = "windows", feature = "standalone-distribution"))]

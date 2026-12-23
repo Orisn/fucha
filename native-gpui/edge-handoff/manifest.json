@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "浮槎浏览器接管",
-  "version": "0.1.0",
-  "description": "仅在浮槎独立版显式启用并运行时，将下载交给浮槎；不读取浏览器登录数据。",
+  "version": "0.1.1",
+  "description": "经允许可在下载时临时唤起浮槎；未接收则由浏览器继续，不读取登录数据。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu6wI3MCvig5Z1ACO7Dh3RSi7pQ/jKK3UkCTNvl3mh8PdF9Gmw6rWtOjdQkPM0BHIXt48xo4FrZ8UAKTZnIdx1CPRtCJL7wSnG3ixxDlV7dNSvjvJCUkFMSi7JaHY7zyx/vdi8OIFpaHqdpnRBPOEtduFRmtqQSMsZgOtljmv9EjtQMT8mFI45Rc8ultK+7Chwybl7Yjeay8Tz4HBuwfE6bntXV7uxbziaWxsNuHEro7hfMFN1IKs4rQbIflqCNSAp5bQO06ncfTjZslq/JK5speWzvKCyZzPgSY/PG6Wh4pTfuwizXlp2+TNe2AAKs9sCa9cOf40Uo3xKIImjZnGXQIDAQAB",
   "permissions": [
     "downloads",

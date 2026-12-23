@@ -25,6 +25,9 @@ const REQUESTS: &str = "requests";
 const RESPONSES: &str = "responses";
 const LOCK: &str = "inbox.lock";
 const HEARTBEAT: &str = "worker.heartbeat";
+const WAKE_LOCK: &str = "wake.lock";
+const COLD_WAIT: Duration = Duration::from_secs(8);
+const OFFER_LIFETIME: Duration = Duration::from_secs(18);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -362,7 +365,18 @@ impl Inbox {
             return Ok(None);
         };
         let filename = clean_filename(&incoming.filename);
-        let _lock = self.lock()?;
+        // Independent browser processes may offer files simultaneously. Do not reject the
+        // second valid request merely because a first admission holds the mailbox briefly.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _lock = loop {
+            match self.lock() {
+                Ok(lock) => break lock,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if Self::enabled(&self.dir)?.origin != origin {
             return Ok(None);
         }
@@ -403,6 +417,15 @@ impl Inbox {
             return Ok(None);
         };
         let path = self.request_path(&id)?;
+        // Never replay an old orphan on a later cold launch after its browser was closed.
+        let fresh = check_file(&path)?
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age <= OFFER_LIFETIME);
+        if !fresh {
+            fs::remove_file(&path)?;
+            return Ok(Some((None, Outcome::Unavailable)));
+        }
         let parsed = read_json::<Request>(&path);
         let outcome = match parsed {
             Ok(Some(request))
@@ -538,6 +561,45 @@ impl Inbox {
             .is_ok_and(|age| age <= within)
     }
 
+    fn await_with_wake(
+        &self,
+        id: &str,
+        mut timing: Timing,
+        wake: Option<&dyn Fn() -> io::Result<bool>>,
+    ) -> Outcome {
+        let mut leader = None;
+        if let Some(launch) = wake {
+            let gate = self.dir.join(WAKE_LOCK);
+            let lock_result = check_file(&gate).and_then(|_| {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&gate)?;
+                file.try_lock().map_err(io::Error::from)?;
+                Ok(file)
+            });
+            match lock_result {
+                Ok(file) => match launch() {
+                    Ok(true) => {
+                        timing.heartbeat_wait = COLD_WAIT;
+                        leader = Some(file);
+                    }
+                    Ok(false) => {} // Existing GUI holds the primary lock; no window restore.
+                    Err(_) => {}    // Normal bounded browser fallback still wins.
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    timing.heartbeat_wait = COLD_WAIT;
+                }
+                Err(_) => {}
+            }
+        }
+        let result = self.await_response(id, timing);
+        drop(leader);
+        result
+    }
+
     fn await_response(&self, id: &str, timing: Timing) -> Outcome {
         if !self.heartbeat_fresh(timing.heartbeat_age) {
             let grace = Instant::now() + timing.heartbeat_wait;
@@ -638,6 +700,17 @@ pub fn serve_native(
     output: &mut impl Write,
     timing: Timing,
 ) -> io::Result<Outcome> {
+    serve_with_wake(inbox, args, input, output, timing, None)
+}
+
+fn serve_with_wake(
+    inbox: &Inbox,
+    args: &[String],
+    input: &mut impl Read,
+    output: &mut impl Write,
+    timing: Timing,
+    wake: Option<&dyn Fn() -> io::Result<bool>>,
+) -> io::Result<Outcome> {
     let Some(origin) = valid_host_args(args) else {
         write_frame(output, Outcome::Refused)?;
         return Ok(Outcome::Refused);
@@ -650,7 +723,7 @@ pub fn serve_native(
         }
     };
     let outcome = match inbox.enqueue(origin, incoming) {
-        Ok(Some(request)) => inbox.await_response(&request.id, timing),
+        Ok(Some(request)) => inbox.await_with_wake(&request.id, timing, wake),
         Ok(None) => Outcome::Refused,
         Err(_) => Outcome::Unavailable,
     };
@@ -667,7 +740,24 @@ pub fn run_native_host(args: &[String]) -> io::Result<()> {
         // The extension treats an unavailable host as a reason to keep the browser download.
         return write_frame(&mut output, Outcome::Unavailable);
     };
-    serve_native(&inbox, args, &mut input, &mut output, Timing::default()).map(|_| ())
+    #[cfg(all(windows, feature = "standalone-distribution"))]
+    let wake: Option<&dyn Fn() -> io::Result<bool>> = crate::settings::Preferences::load_owned()
+        .ok()
+        .filter(|p| p.browser_wake_allowed())
+        .map(|_| {
+            &crate::standalone_distribution::wake_for_browser as &dyn Fn() -> io::Result<bool>
+        });
+    #[cfg(not(all(windows, feature = "standalone-distribution")))]
+    let wake = None;
+    serve_with_wake(
+        &inbox,
+        args,
+        &mut input,
+        &mut output,
+        Timing::default(),
+        wake,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -700,6 +790,107 @@ mod tests {
             response_wait: Duration::from_millis(800),
             poll: Duration::from_millis(5),
         }
+    }
+
+    #[test]
+    fn cold_offer_authorizes_one_wake_then_waits_for_startup() {
+        use std::cell::Cell;
+        let (root, inbox) = test_root();
+        let base = root.path().to_path_buf();
+        let calls = Cell::new(0);
+        let launch = || {
+            calls.set(calls.get() + 1);
+            let dir = base.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(145));
+                let w = Inbox::at(&dir).unwrap();
+                w.touch_heartbeat().unwrap();
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if matches!(w.service_one(|_| Outcome::Accepted), Ok(Some(_))) {
+                        break;
+                    }
+                    assert!(Instant::now() < until);
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            Ok(true)
+        };
+        let msg = framed(
+            br#"{"version":2,"action":"download","url":"https://example.invalid/fixture.txt"}"#,
+        );
+        let mut out = Vec::new();
+        let result = serve_with_wake(
+            &inbox,
+            &args(),
+            &mut msg.as_slice(),
+            &mut out,
+            fast_timing(),
+            Some(&launch),
+        )
+        .unwrap();
+        assert_eq!(result, Outcome::Accepted);
+        assert_eq!(calls.get(), 1);
+        assert!(!inbox.has_requests().unwrap());
+    }
+
+    #[test]
+    fn invalid_or_unpermitted_offer_never_calls_wake() {
+        let (_root, inbox) = test_root();
+        let launch = || -> io::Result<bool> { panic!("invalid input must never launch an app") };
+        for (origin, url) in [
+            (ORIGIN, "file:///test"),
+            (
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+                "https://example.invalid/test",
+            ),
+        ] {
+            let j = serde_json::json!({"version":VERSION,"action":"download","url":url});
+            let msg = framed(j.to_string().as_bytes());
+            let mut out = Vec::new();
+            assert_eq!(
+                serve_with_wake(
+                    &inbox,
+                    &[origin.into()],
+                    &mut msg.as_slice(),
+                    &mut out,
+                    fast_timing(),
+                    Some(&launch)
+                )
+                .unwrap(),
+                Outcome::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn expired_orphan_is_not_replayed_after_restart() {
+        let (_root, inbox) = test_root();
+        let item = inbox
+            .enqueue(
+                ORIGIN,
+                Incoming {
+                    version: VERSION,
+                    action: "download".into(),
+                    url: "https://example.invalid/expired".into(),
+                    filename: String::new(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let path = inbox.request_path(&item.id).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - OFFER_LIFETIME - Duration::from_secs(2))
+            .unwrap();
+        let result = inbox
+            .service_one(|_| panic!("stale downloads must not be added"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.1, Outcome::Unavailable);
+        assert!(!path.exists());
     }
 
     #[test]

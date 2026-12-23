@@ -227,6 +227,19 @@ impl Dashboard {
                             cx.notify();
                         })),
                 )
+                .child(
+                    Switch::new("browser-wake-on-download")
+                        .label("关闭窗口后，允许下载临时唤起浮槎")
+                        .checked(self.draft_browser_wake && self.draft_browser_takeover)
+                        .disabled(!self.draft_browser_takeover || self.submitting || self.closing)
+                        .on_change(cx.listener(|view, checked, _, cx| {
+                            view.draft_browser_wake = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(hint(
+                    "仅在接管下载时启动到托盘，不更改开机启动。未启用托盘保活时，下载结束并空闲后会自动退出。", cx,
+                ))
                 .child(hint(
                     "保存后仅登记浮槎自己的原生宿主，不改动 MDM、浏览器扩展或登录数据。",
                     cx,

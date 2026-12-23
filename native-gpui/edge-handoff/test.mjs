@@ -135,8 +135,7 @@ const suggestCounter = (state) => () => {
   state.events.push("suggest");
 };
 
-// Accepted by the core receipt: suggest exactly once inside the successful cancel callback,
-// and erase only after the browser confirms cancellation.
+// Resolve the filename before cancellation, and erase after cancellation succeeds.
 {
   const s = harness();
   s.reply = { version: 2, ok: true, result: "accepted" };
@@ -151,7 +150,7 @@ const suggestCounter = (state) => () => {
   assert.equal(s.suggested, 1);
   assert.deepEqual(s.cancelled, [7]);
   assert.deepEqual(s.erased, [7]);
-  assert.deepEqual(s.events, ["cancel:7", "suggest", "erase:7"]);
+  assert.deepEqual(s.events, ["suggest", "cancel:7", "erase:7"]);
   assert.equal(s.pendingTimers(), 0);
   assert.equal(s.badges.at(-1), "OK");
 }
@@ -167,7 +166,7 @@ const suggestCounter = (state) => () => {
   assert.equal(s.suggested, 1);
   assert.deepEqual(s.cancelled, [10]);
   assert.deepEqual(s.erased, []);
-  assert.deepEqual(s.events, ["cancel:10", "suggest"]);
+  assert.deepEqual(s.events, ["suggest", "cancel:10"]);
   assert.equal(s.badges.at(-1), "!");
   assert.match(s.titles.at(-1), /下载继续/);
 }
@@ -222,7 +221,7 @@ const suggestCounter = (state) => () => {
   assert.equal(s.onDetermining(item({ id: 12 }), suggest), true);
   await flush();
   assert.equal(s.suggested, 0);
-  assert.deepEqual(s.timerDelays, [15000]);
+  assert.deepEqual(s.timerDelays, [27000]);
   assert.equal(s.pendingTimers(), 1);
   s.runTimers();
   await flush();
@@ -273,4 +272,29 @@ const suggestCounter = (state) => () => {
   assert.equal(s.pendingTimers(), 0);
 }
 
+// Reentry for one browser ID has one admission and one cancel; different user gestures are distinct.
+{
+  const s = harness();
+  s.nativeNeverResponds = true;
+  s.onDetermining(item(), suggestCounter(s));
+  s.onDetermining(item(), suggestCounter(s));
+  assert.equal(s.native.length, 1);
+  s.native[0].callback({ version: 2, ok: true, result: "accepted" });
+  await flush();
+  assert.equal(s.suggested, 2);
+  assert.deepEqual(s.events, ["suggest", "suggest", "cancel:7", "erase:7"]);
+}
+{
+  const s = harness();
+  s.onMenu({menuItemId:"offer-link-to-fucha", linkUrl:"https://example.invalid/private"}, {incognito:true});
+  assert.equal(s.native.length, 0);
+}
+{
+  const s = harness();
+  s.reply = {version:2,ok:true,result:"unavailable"};
+  s.onDetermining(item(), suggestCounter(s));
+  await flush();
+  assert.equal(s.suggested,1);
+  assert.deepEqual(s.cancelled,[]);
+}
 console.log("fucha browser extension handoff tests passed");

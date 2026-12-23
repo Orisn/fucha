@@ -64,9 +64,11 @@ impl Paths {
             .map_err(|e| e.to_string())?;
         #[cfg(feature = "standalone-distribution")]
         let host = {
-            let install = crate::pair_updates::Install::locate(&current)
+            let _install = crate::pair_updates::Install::locate(&current)
                 .map_err(|e| format!("无法定位独立版稳定宿主入口：{e}"))?;
-            install.stable_gui()
+            // A pre-cold-wake bootstrap handles native stdin itself, before selecting updates.
+            // Bind to the current verified pair; ordinary launches refresh this owned manifest.
+            current.clone()
         };
         #[cfg(not(feature = "standalone-distribution"))]
         let host = {
@@ -241,6 +243,29 @@ fn restore_keys(registry: &dyn Registry, old: &[(String, Option<String>)]) {
     }
 }
 
+fn refresh_owned_at(paths: &Paths, registry: &dyn Registry) -> Result<(), String> {
+    let _inbox =
+        Inbox::at(&paths.local_data).map_err(|_| "未发现有效的接管授权，请在设置中重新确认")?;
+    let mut ours = false;
+    for (_, key) in BROWSER_KEYS {
+        match registry.get(key, "").map_err(|e| e.to_string())? {
+            Some(value) if is_our_manifest_value(paths, &value) => ours = true,
+            Some(_) => return Err("宿主登记不属于此安装；未更改".into()),
+            None => {}
+        }
+    }
+    if !ours {
+        return Err("浏览器宿主未登记；请在设置中重新确认".into());
+    }
+    materialize_extension(&paths.local_data)?;
+    write_manifest(paths)
+}
+
+#[cfg(all(windows, feature = "standalone-distribution"))]
+pub fn refresh_owned_installation() -> Result<(), String> {
+    refresh_owned_at(&Paths::runtime()?, &SystemRegistry)
+}
+
 pub fn enable_at(paths: &Paths, registry: &dyn Registry) -> Result<(), String> {
     let base = paths
         .local_data
@@ -323,6 +348,7 @@ fn cleanup_handoff(root: &Path) -> io::Result<()> {
     }
     for leaf in [
         "worker.heartbeat",
+        "wake.lock",
         "inbox.lock",
         PERMISSION_FILE,
         MANIFEST_FILE,
@@ -614,6 +640,27 @@ mod tests {
             EXTENSION_BACKGROUND.as_bytes()
         );
         Inbox::at(&paths.local_data).unwrap();
+    }
+
+    #[test]
+    fn upgrade_refresh_does_not_clear_requests_or_grant_permissions() {
+        let (_temp, paths) = fixture();
+        let registry = MemoryRegistry::new();
+        assert!(refresh_owned_at(&paths, &registry).is_err());
+        enable_at(&paths, &registry).unwrap();
+        let pending = paths
+            .manifest
+            .parent()
+            .unwrap()
+            .join("requests/abc123.json");
+        std::fs::write(&pending, b"sentinel").unwrap();
+        refresh_owned_at(&paths, &registry).unwrap();
+        assert_eq!(std::fs::read(&pending).unwrap(), b"sentinel");
+        registry
+            .set(EDGE_HOST_KEY, "", r"C:\\AnotherApp\\manifest.json")
+            .unwrap();
+        assert!(refresh_owned_at(&paths, &registry).is_err());
+        assert!(pending.exists());
     }
 
     #[test]

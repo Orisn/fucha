@@ -57,6 +57,10 @@ pub struct Dashboard {
     #[cfg(feature = "edge-handoff")]
     draft_browser_takeover: bool,
     #[cfg(feature = "edge-handoff")]
+    draft_browser_wake: bool,
+    #[cfg(all(windows, feature = "standalone-distribution"))]
+    browser_last_active: Instant,
+    #[cfg(feature = "edge-handoff")]
     browser_note: String,
     #[cfg(feature = "edge-handoff")]
     browser_polling: bool,
@@ -261,6 +265,10 @@ impl Dashboard {
             #[cfg(feature = "edge-handoff")]
             draft_browser_takeover: prefs.browser_takeover,
             #[cfg(feature = "edge-handoff")]
+            draft_browser_wake: prefs.browser_wake_on_download,
+            #[cfg(all(windows, feature = "standalone-distribution"))]
+            browser_last_active: Instant::now(),
+            #[cfg(feature = "edge-handoff")]
             browser_note: String::new(),
             #[cfg(feature = "edge-handoff")]
             browser_polling: false,
@@ -432,7 +440,7 @@ impl Dashboard {
             }
         })
         .detach();
-        if view.updates_supported() && !cfg!(test) {
+        if view.updates_supported() && !view.desktop.is_browser_only() && !cfg!(test) {
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 if weak
@@ -664,8 +672,18 @@ impl Dashboard {
             self.browser_heartbeat = false;
             self.browser_heartbeat_at = None;
         }
-        if self.browser_polling || !inbox.has_requests().unwrap_or(false) {
+        // Do not consume the offer before the verified core handshake or while quitting.
+        if self.desktop.shutdown_started()
+            || self.desktop.exit_requested()
+            || (enabled && self.endpoint.is_none())
+            || self.browser_polling
+            || !inbox.has_requests().unwrap_or(false)
+        {
             return;
+        }
+        #[cfg(all(windows, feature = "standalone-distribution"))]
+        {
+            self.browser_last_active = Instant::now();
         }
         self.browser_polling = true;
         let control = self.endpoint.clone();
@@ -754,6 +772,24 @@ impl Dashboard {
         if crate::standalone_distribution::take_restore_request() {
             self.restore_window(cx);
         }
+        // A browser-only instance is transient unless normal tray keep-alive is enabled.
+        if self.desktop.is_browser_only() && !self.desktop.background_keep_alive() {
+            if self.browser_polling
+                || self
+                    .list
+                    .downloads
+                    .iter()
+                    .any(|row| row.status == Status::Downloading)
+            {
+                self.browser_last_active = Instant::now();
+            } else if self.browser_last_active.elapsed() >= Duration::from_secs(45)
+                && !crate::edge_inbox::Inbox::user()
+                    .is_ok_and(|i| i.has_requests().unwrap_or(false))
+            {
+                self.request_exit(cx);
+                return;
+            }
+        }
         for action in crate::tray::poll_events() {
             match action {
                 crate::tray::TrayAction::Restore => self.restore_window(cx),
@@ -774,6 +810,7 @@ impl Dashboard {
             })
             .is_ok()
         {
+            desktop.set_browser_only(false);
             desktop.set_hidden(false);
             cx.notify();
         }
@@ -878,6 +915,7 @@ impl Dashboard {
         #[cfg(feature = "edge-handoff")]
         {
             self.draft_browser_takeover = self.prefs.browser_takeover;
+            self.draft_browser_wake = self.prefs.browser_wake_on_download;
             self.browser_note.clear();
         }
         self.open_panel(Page::Settings, window, cx);
@@ -1009,6 +1047,10 @@ impl Dashboard {
             reduced_motion: self.draft_reduce_motion,
             auto_update: self.draft_auto_update,
             browser_takeover,
+            #[cfg(feature = "edge-handoff")]
+            browser_wake_on_download: self.draft_browser_wake && browser_takeover,
+            #[cfg(not(feature = "edge-handoff"))]
+            browser_wake_on_download: false,
             background_keep_alive: self.draft_background_keep_alive,
             startup: self.draft_startup,
         };
