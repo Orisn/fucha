@@ -236,6 +236,25 @@ pub fn wake_for_browser() -> io::Result<bool> {
     let current = std::env::current_exe()?;
     // startup() in the child revalidates the pair and routes to the selected version.
     // It also checks the actual permission and saved opt-in again before starting the core.
+    // Chromium owns these pipes. Null child stdio alone still lets Windows inherit
+    // the original handles; the browser then cannot observe EOF until the idle worker dies.
+    // This native host handles a single offer and never needs inheritable stdio again.
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
     start_command(&current).arg(BROWSER_WAKE_FLAG).spawn()?;
     Ok(true)
 }
