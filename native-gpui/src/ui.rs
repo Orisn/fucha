@@ -695,12 +695,22 @@ impl Dashboard {
                         if !enabled {
                             return crate::edge_inbox::Outcome::Unavailable;
                         }
-                        let Some(control) = &control else {
+                        let Some(crate::connection::Control::Owned(control)) = control.as_deref()
+                        else {
                             return crate::edge_inbox::Outcome::Unavailable;
                         };
                         let Ok(add) = crate::browser_integration::browser_add(request) else {
                             return crate::edge_inbox::Outcome::Refused;
                         };
+                        let Ok(settings) = control.transfer_settings(None) else {
+                            return crate::edge_inbox::Outcome::Unavailable;
+                        };
+                        if !crate::browser_integration::public_file_metadata(
+                            &add.url,
+                            &settings.proxy,
+                        ) {
+                            return crate::edge_inbox::Outcome::Refused;
+                        }
                         match control.send(&Command::Add(add)) {
                             Ok(_) => crate::edge_inbox::Outcome::Accepted,
                             Err(_) => crate::edge_inbox::Outcome::Refused,

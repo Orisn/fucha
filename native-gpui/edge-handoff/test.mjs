@@ -18,6 +18,7 @@ function harness() {
   const timers = new Map();
   const state = {
     native: [],
+    paused: [], resumed: [], pauseError: false, resumeError: false,
     cancelled: [],
     erased: [],
     suggested: 0,
@@ -74,6 +75,16 @@ function harness() {
       onDeterminingFilename: {
         addListener(fn) { state.onDetermining = fn; },
       },
+      pause(id, callback) {
+        state.paused.push(id);
+        chrome.runtime.lastError = state.pauseError ? {message:"cannot reserve"} : null;
+        try { callback(); } finally { chrome.runtime.lastError=null; }
+      },
+      resume(id, callback) {
+        state.resumed.push(id);
+        chrome.runtime.lastError = state.resumeError ? {message:"cannot resume"} : null;
+        try { callback(); } finally { chrome.runtime.lastError=null; }
+      },
       cancel(id, callback) {
         state.events.push(`cancel:${id}`);
         state.cancelled.push(id);
@@ -127,6 +138,7 @@ const item = (overrides = {}) => ({
   finalUrl: "https://example.invalid/download/archive.zip#private",
   filename: "C:\\Users\\private\\archive.zip",
   incognito: false,
+  danger: "safe",
   state: "in_progress",
   ...overrides,
 });
@@ -168,7 +180,7 @@ const suggestCounter = (state) => () => {
   assert.deepEqual(s.erased, []);
   assert.deepEqual(s.events, ["suggest", "cancel:10"]);
   assert.equal(s.badges.at(-1), "!");
-  assert.match(s.titles.at(-1), /下载继续/);
+  assert.match(s.titles.at(-1), /不要重复恢复/);
 }
 
 // Synchronous cancel failure also falls back once and leaves the download untouched.
@@ -246,6 +258,8 @@ const suggestCounter = (state) => () => {
     item({ url: "file:///secret", finalUrl: "file:///secret" }),
     item({ url: "https://user:pass@example.invalid/secret", finalUrl: "https://user:pass@example.invalid/secret" }),
     item({ incognito: true }),
+    item({ danger: "asyncScanning" }),
+    item({ danger: "file" }),
     item({ state: "complete" }),
   ];
   for (const badItem of bad) {
@@ -278,6 +292,7 @@ const suggestCounter = (state) => () => {
   s.nativeNeverResponds = true;
   s.onDetermining(item(), suggestCounter(s));
   s.onDetermining(item(), suggestCounter(s));
+  await flush();
   assert.equal(s.native.length, 1);
   s.native[0].callback({ version: 2, ok: true, result: "accepted" });
   await flush();
@@ -298,3 +313,19 @@ const suggestCounter = (state) => () => {
   assert.deepEqual(s.cancelled,[]);
 }
 console.log("fucha browser extension handoff tests passed");
+
+// Losing the reservation cannot start a second copy. No implicit restart on user cancellation.
+{
+  const s=harness(); s.pauseError=true; s.onDetermining(item(),suggestCounter(s)); await flush();
+  assert.equal(s.native.length,0); assert.equal(s.suggested,1); assert.equal(s.resumed.length,0);
+}
+{
+  const s=harness(); s.reply={version:2,ok:false,result:"refused"};
+  s.onDetermining(item(),suggestCounter(s)); await flush();
+  assert.deepEqual(s.paused,[7]); assert.deepEqual(s.resumed,[7]); assert.deepEqual(s.cancelled,[]);
+}
+{
+  const s=harness(); s.reply={version:2,ok:true,result:"accepted"}; s.cancelError=true;
+  s.onDetermining(item(),suggestCounter(s)); await flush();
+  assert.deepEqual(s.paused,[7]); assert.equal(s.resumed.length,0); assert.equal(s.erased.length,0);
+}

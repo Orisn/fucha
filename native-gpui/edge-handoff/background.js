@@ -88,13 +88,21 @@ function sendOffer(url, filename) {
   });
 }
 
+// Reserve only an in-progress browser item, using the public downloads API. A failed
+// reservation never creates a core task. Real fallback resumes the exact same item.
+function browserOperation(op, id) {
+  return new Promise((resolve) => {
+    try { api.downloads[op](id, () => resolve(!api.runtime.lastError)); }
+    catch { resolve(false); }
+  });
+}
 function cancelAcceptedDownload(id) {
   try {
     api.downloads.cancel(id, () => {
       const error = api.runtime.lastError;
       if (error) {
         // The browser kept the download. Never erase its history entry on failure.
-        showStatus(false, "浏览器取消下载失败；下载继续由浏览器完成");
+        showStatus(false, "浮槎已接单；浏览器未确认取消，请先核对，不要重复恢复");
         return;
       }
       showStatus(true, "已交给浮槎，浏览器下载已取消");
@@ -109,7 +117,7 @@ function cancelAcceptedDownload(id) {
       }
     });
   } catch {
-    showStatus(false, "浏览器取消下载失败；下载继续由浏览器完成");
+    showStatus(false, "浮槎已接单；浏览器未确认取消，请先核对，不要重复恢复");
   }
 }
 
@@ -138,7 +146,7 @@ api.downloads.onDeterminingFilename.addListener((item, suggest) => {
     }
   };
   const url = safeUrl(item.finalUrl || item.url);
-  if (!url || item.incognito || item.paused || item.state !== "in_progress" || !Number.isInteger(item.id)) {
+  if (!url || item.incognito || item.paused || !["safe", "deepScannedSafe"].includes(item.danger) || item.state !== "in_progress" || !Number.isInteger(item.id)) {
     suggestOnce();
     return false;
   }
@@ -154,15 +162,22 @@ api.downloads.onDeterminingFilename.addListener((item, suggest) => {
     for (const callback of callbacks) callback();
   };
   const filename = safeFilename(item, url);
-  sendOffer(url, filename).then((result) => {
-    // Complete all filename callbacks while the download ID is still valid.
+  void (async () => {
+    if (!(await browserOperation("pause", item.id))) {
+      releaseFilename();
+      return; // Already complete/cancelled, or the browser owns an unpausable item.
+    }
+    let result = "unavailable";
+    try { result = await sendOffer(url, filename); } catch { /* keep original */ }
+    // Resolve filename while the ID still exists and is paused. Only now may it be cancelled.
     releaseFilename();
-    if (result === "accepted") cancelAcceptedDownload(item.id);
-    else showStatus(false, FALLBACK[result]);
-  }).catch(() => {
-    releaseFilename();
-    showStatus(false, FALLBACK.unavailable);
-  });
+    if (result === "accepted") {
+      cancelAcceptedDownload(item.id);
+    } else {
+      const resumed = await browserOperation("resume", item.id);
+      showStatus(false, resumed ? FALLBACK[result] : "浮槎未接管；请在浏览器下载列表查看状态或继续");
+    }
+  })();
   return true;
 });
 

@@ -487,6 +487,54 @@ pub fn open_extension_folder() -> Result<(), String> {
     }
 }
 
+/// Only claim files that appear directly accessible without the browser session. Use the
+/// owned downloader's configured route, never browser cookies, authorization or referrers.
+/// HEAD-unsupported, redirected, unclassified, auth-gated or slow responses stay in Edge.
+pub(crate) fn public_file_metadata(url: &str, proxy: &crate::owned::ProxyMode) -> bool {
+    use reqwest::{blocking::Client, header, redirect};
+    use std::time::Duration;
+    let mut builder = Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .redirect(redirect::Policy::none())
+        .referer(false);
+    builder = match proxy {
+        crate::owned::ProxyMode::Direct => builder.no_proxy(),
+        crate::owned::ProxyMode::System => builder,
+        crate::owned::ProxyMode::Manual(url) => match reqwest::Proxy::all(url) {
+            Ok(value) => builder.no_proxy().proxy(value),
+            Err(_) => return false,
+        },
+    };
+    let Ok(response) = builder.build().and_then(|client| client.head(url).send()) else {
+        return false;
+    };
+    if response.status() != reqwest::StatusCode::OK
+        || response.headers().contains_key(header::WWW_AUTHENTICATE)
+    {
+        return false;
+    }
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(mime.as_str(), "text/html" | "application/xhtml+xml") {
+        return false;
+    }
+    !mime.is_empty()
+        || response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|h| {
+                h.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("attachment")
+            })
+}
 /// Build the download request handed to the owned core. The empty directory keeps the core's
 /// existing default-directory behavior unchanged.
 pub fn browser_add(request: &edge_inbox::Request) -> Result<crate::model::Add, String> {
@@ -507,6 +555,69 @@ mod tests {
     use crate::edge_inbox::{EXTENSION_ID, VERSION};
     use crate::win_registry::MemoryRegistry;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn anonymous_metadata_requires_real_public_file_and_never_follows_login() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        for (status, extra, ok) in [
+            ("200 OK", "Content-Type: application/octet-stream\r\n", true),
+            (
+                "200 OK",
+                "Content-Disposition: attachment; filename=x\r\n",
+                true,
+            ),
+            (
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                false,
+            ),
+            (
+                "200 OK",
+                "Content-Type: text/plain\r\nWWW-Authenticate: Basic\r\n",
+                false,
+            ),
+            ("401 Unauthorized", "Content-Type: text/plain\r\n", false),
+            ("302 Found", "Location: http://127.0.0.1:1/login\r\n", false),
+            ("405 Method Not Allowed", "", false),
+        ] {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = l.local_addr().unwrap();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = l.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "HEAD /public HTTP/1.1");
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    assert!(
+                        !["cookie:", "authorization:", "referer:"]
+                            .iter()
+                            .any(|s| lower.starts_with(s))
+                    );
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{extra}Content-Length: 4\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                public_file_metadata(
+                    &format!("http://{addr}/public"),
+                    &crate::owned::ProxyMode::Direct
+                ),
+                ok
+            );
+            thread.join().unwrap();
+        }
+    }
 
     const MDM_KEY: &str =
         r"Software\Google\Chrome\NativeMessagingHosts\com.misterdownloadmanager.host";
