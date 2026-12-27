@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)] [string] $Output,
     [Parameter(Mandatory)] [string] $Version,
-    [string] $Toolchain = '1.100.1',
+    [string] $Toolchain = '1.101.0',
     [switch] $Offline
 )
 Set-StrictMode -Version Latest

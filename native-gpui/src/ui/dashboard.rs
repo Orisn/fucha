@@ -1,11 +1,12 @@
 use super::*;
 use gpui::{Anchor, Hsla, relative};
-use gpui_base::{LogicalStyledExt, Progress, ProgressIndicator, ProgressTrack};
+use gpui_base::{
+    Easing, LogicalStyledExt, Progress, ProgressIndicator, ProgressTrack, Transition, transition,
+};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 
-/// Kit's accessible progress parts with a fixed-width, non-animated fill: periodic
-/// snapshots update the same row rather than creating transition state per download.
-pub(super) fn download_progress(task: &Download, tint: Hsla, cx: &App) -> Progress {
+/// Assistive technology always gets the measured amount, independent of the painted fill.
+pub(super) fn download_progress(task: &Download, tint: Hsla, paint: f32, cx: &App) -> Progress {
     let progress = task.progress();
     let fraction = progress.unwrap_or(0.);
     Progress::new(("download-progress", task.id))
@@ -29,7 +30,7 @@ pub(super) fn download_progress(task: &Download, tint: Hsla, cx: &App) -> Progre
                 .inset_s(px(0.), cx)
                 .h_full()
                 .rounded_full()
-                .w(relative(fraction))
+                .w(relative(motion::paint_fraction(progress, paint)))
                 .bg(tint),
         )
 }
@@ -105,7 +106,7 @@ impl Dashboard {
             .aria_selected(active)
             .accessibility_label(format!("{label}，{count} 项"))
             .active(move |s| s.bg(press))
-            .when(active, |b| b.bg(wash).text_color(accent))
+            .selection(active, wash.into(), accent.into())
             .child(
                 row()
                     .w_full()
@@ -445,7 +446,8 @@ impl Dashboard {
                     .child(hint("操作", cx).w(px(112.))),
             );
         let table = if indices.is_empty() {
-            table.child(
+            table.child(motion::reveal(
+                "empty-downloads",
                 col()
                     .flex_1()
                     .items_center()
@@ -467,18 +469,18 @@ impl Dashboard {
                                 cx.notify();
                             })),
                     ),
-            )
+            ))
         } else {
             table.child(
                 uniform_list(
                     "downloads",
                     indices.len(),
-                    cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |view, range: std::ops::Range<usize>, win, cx| {
                         range
                             .filter_map(|i| {
                                 indices.get(i).and_then(|&n| view.list.downloads.get(n))
                             })
-                            .map(|item| view.download_row(item, cx))
+                            .map(|item| view.download_row(item, win, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -501,12 +503,13 @@ impl Dashboard {
                         .py_4()
                         .gap_3()
                         .when_some(self.issue, |el, issue| {
-                            el.child(
+                            el.child(motion::reveal(
+                                "queue-error",
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().danger)
                                     .child(format!("{} · 暂停操作，正在自动重试", issue.title())),
-                            )
+                            ))
                         })
                         .child(self.summary(&counts, cx))
                         .child(self.batch(cx))
@@ -515,9 +518,32 @@ impl Dashboard {
             )
     }
 
-    fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn download_row(
+        &self,
+        d: &Download,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let id = d.id;
         let progress = d.progress();
+        // Virtualization scopes this state to mounted rows. First paint adopts the real value.
+        // Use a separate identity for changed totals so restoring a task is not a fictitious transfer.
+        let paint = if d.status == Status::Downloading
+            && let Some(actual) = progress
+        {
+            transition(
+                (
+                    gpui::ElementId::from(("transfer-bar", id)),
+                    d.size.unwrap_or(0).to_string(),
+                ),
+                actual,
+                Transition::new(motion::SURFACE).easing(Easing::EaseOut),
+                window,
+                cx,
+            )
+        } else {
+            progress.unwrap_or(0.)
+        };
         let dark = cx.theme().is_dark();
         let tint = match d.status {
             Status::Complete => {
@@ -543,6 +569,22 @@ impl Dashboard {
             }
             _ => cx.theme().muted_foreground.into(),
         };
+        // State labels and hues change immediately; only the dot's emphasis settles.
+        // Initial mounts/scrolls adopt the target instead of replaying a row entrance.
+        let state_strength = match d.status {
+            Status::Downloading | Status::Error => 1.0f32,
+            Status::Complete => 0.92,
+            Status::Queued => 0.82,
+            Status::Stopped => 0.74,
+            Status::Unknown => 0.70,
+        };
+        let dot = transition(
+            (gpui::ElementId::from(("row-signal", id)), "strength"),
+            state_strength,
+            Transition::new(motion::TOUCH).easing(Easing::EaseOut),
+            window,
+            cx,
+        );
         let size = d.size.map(bytes).unwrap_or_else(|| "未知".into());
         let reading = format!("{} / {size}", bytes(d.downloaded));
         let reading = progress
@@ -717,7 +759,7 @@ impl Dashboard {
                 col()
                     .gap_2()
                     .w(px(153.))
-                    .child(download_progress(d, tint.into(), cx))
+                    .child(download_progress(d, tint.into(), paint, cx))
                     .child(hint(reading, cx).truncate()),
             )
             .child(
@@ -729,7 +771,13 @@ impl Dashboard {
                             .gap_1p5()
                             .text_xs()
                             .text_color(tint)
-                            .child(div().size(px(6.)).rounded_full().bg(tint).flex_shrink_0())
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(tint.opacity(dot))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)

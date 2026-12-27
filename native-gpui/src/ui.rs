@@ -17,7 +17,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Disableable, Selectable, Sizable, Theme, ThemeMode,
-    button::{Button, ButtonCustomVariant, ButtonVariants},
+    button::{Button as KitButton, ButtonCustomVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit_assets::IconName;
@@ -72,8 +72,6 @@ pub struct Dashboard {
     previous_focus: Option<FocusHandle>,
     closing: bool,
     panel_epoch: usize,
-    panel_opened_at: Option<Instant>,
-    panel_exit_from: f32,
     draft_reduce_motion: bool,
     draft_auto_update: bool,
     draft_background_keep_alive: bool,
@@ -162,24 +160,14 @@ fn quiet_input(
     disabled: bool,
     window: &Window,
     cx: &App,
-) -> Input {
+) -> motion::Field {
     let focused = !disabled && field.read(cx).focus_handle(cx).is_focused(window);
-    Input::new(field)
-        .aria_label(label)
-        .cleanable(true)
-        .disabled(disabled)
-        .focus_bordered(false)
-        // One strong color edge at a fixed width instead of a heavy outer glow.
-        .when(focused, |input| {
-            input.border_color(if cx.theme().is_dark() {
-                rgb(0x86b9ef)
-            } else {
-                rgb(0x285b95)
-            })
-        })
+    motion::Field::new(field, label, disabled, focused)
 }
+
 fn preview_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);
+    motion::configure(cx);
     chrome::sync(window, cx.theme().is_dark());
 }
 fn set(field: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
@@ -280,8 +268,6 @@ impl Dashboard {
             previous_focus: None,
             closing: false,
             panel_epoch: 0,
-            panel_opened_at: None,
-            panel_exit_from: 1.0,
             draft_reduce_motion: prefs.reduced_motion,
             draft_auto_update: prefs.auto_update,
             draft_background_keep_alive: prefs.background_keep_alive,
@@ -418,14 +404,17 @@ impl Dashboard {
                 });
             }
         }
+        motion::preference(view.prefs.reduced_motion, cx);
         chrome::sync(window, cx.theme().is_dark());
         #[cfg(target_os = "windows")]
         {
-            cx.observe_window_activation(window, |_, window, cx| {
+            cx.observe_window_activation(window, |v, window, cx| {
+                motion::preference(v.motion_override(), cx);
                 chrome::sync(window, cx.theme().is_dark())
             })
             .detach();
-            cx.observe_window_appearance(window, |_, window, cx| {
+            cx.observe_window_appearance(window, |v, window, cx| {
+                motion::preference(v.motion_override(), cx);
                 chrome::sync(window, cx.theme().is_dark())
             })
             .detach();
@@ -1434,6 +1423,8 @@ mod archives;
 mod dashboard;
 mod forms;
 mod media;
+mod motion;
+use motion::Button;
 mod panels;
 mod queue_order;
 mod rss;
@@ -1442,6 +1433,20 @@ pub(crate) use panels::init;
 
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired = !matches!(self.page, Page::List) && !self.closing;
+        let presentation = gpui_base::Presence::new("fucha-inspector", desired)
+            .transition(
+                gpui_base::Transition::new(if self.closing {
+                    motion::EXIT
+                } else {
+                    motion::PANEL
+                })
+                .easing(gpui_base::Easing::EaseOut),
+            )
+            .sample(window, cx);
+        if self.closing && !presentation.should_render() {
+            self.reset_panel();
+        }
         let panel_open = !matches!(self.page, Page::List);
         if !panel_open
             && let Some(focus) = self.previous_focus.take()
@@ -1456,7 +1461,7 @@ impl Render for Dashboard {
         } else {
             self.home(window, cx)
         };
-        let panel = panel_open.then(|| self.panel(window, cx));
+        let panel = panel_open.then(|| self.panel(presentation.progress, window, cx));
         let mode = match self.mode {
             Mode::Demo => "模拟模式 · 不连接下载核心",
             Mode::Offline => "离线预览 · 不会连接本机核心",
@@ -1484,13 +1489,20 @@ impl Render for Dashboard {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(hint(mode, cx).flex_shrink_0())
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .child(self.status.clone()),
-                    )
+                    .child(div().flex_1().truncate().text_xs().when(
+                        !self.status.is_empty(),
+                        |el| {
+                            el.child(motion::reveal(
+                                "footer-notice",
+                                div().truncate().child(
+                                    gpui_component::live_region::LiveRegion::new(
+                                        "fucha-action-result",
+                                        self.status.clone(),
+                                    ),
+                                ),
+                            ))
+                        },
+                    ))
                     .children(update_button)
                     .when(!self.status.is_empty() && !self.submitting, |el| {
                         el.child(

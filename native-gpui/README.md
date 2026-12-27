@@ -4,18 +4,18 @@
 
 ## 先试界面
 
-在 `native-gpui` 目录运行。需要 Rust **1.100.1 stable**（实测版本）；仓库原先的 1.95 无法编译此版 GPUI 的宏依赖。无需修改全局默认工具链。
+在 `native-gpui` 目录运行。使用仓库根目录钉住的 Rust **1.101.0**。客户端是单独的 Cargo 工作区，但从此目录运行同样遵循根目录的工具链和配置；无需修改全局默认。
 
 ```sh
-rustup toolchain install 1.100.1 --profile minimal
-cargo +1.100.1 run --locked -- --mock
-cargo +1.100.1 run --locked -- --offline
-cargo +1.100.1 test --locked
+rustup toolchain install 1.101.0 --profile minimal
+cargo +1.101.0 run --locked -- --mock
+cargo +1.101.0 run --locked -- --offline
+cargo +1.101.0 test --locked
 ```
 
 - 无参数或 `--mock`：模拟下载，可试暂停、继续、添加、队列、移除、删除确认与设置。只操作内存，不读取 MDM 配置，不请求输入的 URL，不创建下载文件。
 - `--offline`：预览离线引导，可切入模拟模式，不发起连接。
-- **只有显式传入 `--live` 才连接真实核心。** 在已有下载核心运行且用户已启用本机自动化 API 时运行 `cargo +1.100.1 run --locked -- --live`。此模式的操作会影响真实任务，确认“删除文件”将请求核心一并删除磁盘文件。请先用独立测试环境验证，不要用生产列表试删。
+- **只有显式传入 `--live` 才连接真实核心。** 在已有下载核心运行且用户已启用本机自动化 API 时运行 `cargo +1.101.0 run --locked -- --live`。此模式的操作会影响真实任务，确认“删除文件”将请求核心一并删除磁盘文件。请先用独立测试环境验证，不要用生产列表试删。
 
 Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux 需要可用的 X11 或 Wayland、图形驱动、字体及开发库（如 fontconfig、xkbcommon、xkbcommon-x11）。图形窗口需要桌面会话；GPUI 的无屏交互测试不需要显示器。首次构建会从 crates.io 下载依赖。
 
@@ -76,3 +76,5 @@ Windows 使用 MSVC Rust、Visual Studio C++ Build Tools 和 Windows SDK。Linux
 预览发布同时提供当前用户安装程序（`-setup.exe`）和便携 ZIP。安装版默认位于 `%LOCALAPPDATA%\Programs\Fucha GPUI Preview`，有独立的开始菜单快捷方式和卸载入口，不需要管理员权限。不安装、改动或卸载旧 MDM 与浏览器扩展；卸载也不清理浮槎的用户偏好或下载文件。
 
 两个附件来自同一份已校验的文件树。安装版和便携版都沿用原来的 GitHub Releases ZIP 更新协议：校验后暂存，须点「重启并更新」才替换。Windows「已安装的应用」里显示的是最近运行安装程序时的版本，应用内显示实际版本。未来新增的便携文件不一定会被旧卸载程序跟踪。两种发布文件都未签名，发布页的 `SHA256SUMS.txt` 可核对文件完整性。
+
+原生交互与无障碍约定见 [界面微动效](MOTION.md)。

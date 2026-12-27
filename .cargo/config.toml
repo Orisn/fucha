@@ -1,0 +1,3 @@
+# Applies only when Cargo resolves new crates, never refreshes the locked graph.
+[registry]
+global-min-publish-age = "3 days"

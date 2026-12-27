@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+        run: rustup toolchain install 1.101.0 --profile minimal --target x86_64-pc-windows-msvc
       - name: Build paired Windows executables and verify ZIP
         run: ./native-gpui/tools/package-standalone-windows.ps1 -Output "$env:RUNNER_TEMP/dist" -Version $env:VERSION
       - name: Install, start, close and uninstall

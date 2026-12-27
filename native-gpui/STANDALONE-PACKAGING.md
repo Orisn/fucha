@@ -13,7 +13,7 @@
   `fucha-standalone-pair.json` 记录 Windows x64 的两份 EXE 哈希、源码 SHA、
   独立发布版本、私有管道格式和 profile schema。Core 和 GUI 握手时检查源码 SHA。
 - 从该源码的干净 Git 工作树在 Windows x64 构建。需要 Microsoft C++ Build Tools、
-  Windows SDK、Rust 1.100.1、Inno Setup 6。`Output` 使用仓库外的新空目录：
+  Windows SDK、Rust 1.101.0、Inno Setup 6。`Output` 使用仓库外的新空目录：
 
 ```powershell
 $dist = Join-Path $env:TEMP ('fucha-standalone-package-' + [guid]::NewGuid().ToString('N'))
@@ -103,8 +103,8 @@ Windows 托盘、后台保活和开机启动同样默认关闭且只作用于独
 
 
 本主分支不包含验证分支的 CI 配置或合成测试工具。普通 Windows x64 编译
-使用 PowerShell 7、MSVC Build Tools/Windows SDK 与 Rust 1.100.1。
-按两个清单分别执行 `cargo +1.100.1 fetch --locked --target x86_64-pc-windows-msvc --manifest-path <Cargo.toml>`，
+使用 PowerShell 7、MSVC Build Tools/Windows SDK 与 Rust 1.101.0。
+按两个清单分别执行 `cargo +1.101.0 fetch --locked --target x86_64-pc-windows-msvc --manifest-path <Cargo.toml>`，
 再运行便携包命令并加 `-Offline`。浏览器原生宿主和扩展脚本内嵌在
 `fucha-gpui.exe`，不增加第三个发布 EXE；公开媒体配套工具需在设置中手动准备。
 安装器的受控安装及卸载验证依然需要干净的独立 Windows 环境。

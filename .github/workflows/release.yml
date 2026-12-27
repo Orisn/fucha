@@ -57,8 +57,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-${{ runner.os }}-cargo-
+          key: release-${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
@@ -68,7 +68,7 @@ jobs:
           if ("v$v" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} but Cargo.toml says $v" }
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Inno Setup
         shell: pwsh
@@ -215,8 +215,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-${{ runner.os }}-cargo-
+          key: release-${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Libraries and packaging tools
         run: |
@@ -254,8 +254,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-${{ runner.os }}-cargo-
+          key: release-${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Apple Silicon and Intel .dmg
         env:

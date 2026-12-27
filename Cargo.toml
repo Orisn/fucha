@@ -20,7 +20,6 @@ mdm-extract = { path = "crates/extract" }
 mdm-geo = { path = "crates/geo" }
 mdm-ipc = { path = "crates/ipc" }
 mdm-labserver = { path = "crates/labserver" }
-mdm-mcp = { path = "crates/mcp" }
 mdm-platform = { path = "crates/platform" }
 mdm-remote = { path = "crates/remote" }
 mdm-tools = { path = "crates/tools" }

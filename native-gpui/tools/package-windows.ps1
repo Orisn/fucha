@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Output,
-    [string] $Toolchain = '1.100.1',
+    [string] $Toolchain = '1.101.0',
     [string] $Version = ''
 )
 

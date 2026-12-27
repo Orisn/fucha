@@ -54,7 +54,9 @@ pub(super) fn panel(
                 .py_4()
                 .border_t_1()
                 .border_color(cx.theme().border)
-                .when(!status.is_empty(), |el| el.child(hint(status, cx)))
+                .when(!status.is_empty(), |el| {
+                    el.child(motion::reveal("panel-status", hint(status, cx)))
+                })
                 .child(row().justify_end().child(buttons)),
         )
 }
@@ -440,10 +442,11 @@ impl Dashboard {
                             .disabled(self.submitting)
                             .on_change(cx.listener(|view, checked, _, cx| {
                                 view.draft_reduce_motion = *checked;
+                                motion::preference(*checked, cx);
                                 cx.notify();
                             })),
                     )
-                    .child(hint("减少动态效果时，面板即时打开和关闭。", cx)),
+                    .child(hint("开启后按钮、筛选、进度反馈与面板切换均即时完成；关闭时仍遵循系统偏好。", cx)),
             ))
             .when(self.mode == Mode::Live, |el| {
                 let state = self.issue.map(Issue::title).unwrap_or_else(|| {

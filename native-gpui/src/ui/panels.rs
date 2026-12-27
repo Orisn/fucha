@@ -1,21 +1,12 @@
 use super::*;
-use gpui::{Animation, AnimationExt as _, AnyElement, KeyBinding, Role, actions, rgba};
+use gpui::{AnyElement, KeyBinding, Role, actions, rgba};
 use gpui_component::FocusTrapElement as _;
 
-const ENTER: Duration = Duration::from_millis(220);
-const EXIT: Duration = Duration::from_millis(150);
 actions!(fucha, [DismissPanel]);
 
 pub(crate) fn init(cx: &mut App) {
+    motion::configure(cx);
     cx.bind_keys([KeyBinding::new("escape", DismissPanel, Some("FuchaPanel"))]);
-}
-
-// A quick initial response with a soft landing; no overshoot or repeated movement.
-fn settle(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(4)
-}
-fn depart(t: f32) -> f32 {
-    t * t
 }
 
 impl Dashboard {
@@ -26,7 +17,6 @@ impl Dashboard {
         self.panel_epoch = self.panel_epoch.wrapping_add(1);
         self.closing = false;
         self.page = page;
-        self.panel_opened_at = (!self.reduced(cx)).then(|| cx.background_executor().now());
         self.panel_focus.focus(window, cx);
         cx.notify();
     }
@@ -35,16 +25,17 @@ impl Dashboard {
         self.panel_epoch = self.panel_epoch.wrapping_add(1);
         self.closing = false;
         self.page = Page::List;
-        self.panel_opened_at = None;
     }
 
+    pub(super) fn motion_override(&self) -> bool {
+        if matches!(self.page, Page::Settings) {
+            self.draft_reduce_motion
+        } else {
+            self.prefs.reduced_motion
+        }
+    }
     pub(super) fn reduced(&self, cx: &App) -> bool {
-        cx.reduce_motion()
-            || if matches!(self.page, Page::Settings) {
-                self.draft_reduce_motion
-            } else {
-                self.prefs.reduced_motion
-            }
+        self.motion_override() || cx.reduce_motion()
     }
 
     pub(super) fn close_panel(&mut self, cx: &mut Context<Self>) {
@@ -55,16 +46,9 @@ impl Dashboard {
             self.reset_panel();
         } else {
             self.closing = true;
-            self.panel_exit_from = self.panel_opened_at.map_or(1.0, |start| {
-                let elapsed = cx
-                    .background_executor()
-                    .now()
-                    .saturating_duration_since(start);
-                settle((elapsed.as_secs_f32() / ENTER.as_secs_f32()).clamp(0., 1.))
-            });
             let epoch = self.panel_epoch;
             cx.spawn(async move |weak, cx| {
-                cx.background_executor().timer(EXIT).await;
+                cx.background_executor().timer(motion::EXIT).await;
                 let _ = weak.update(cx, |view, cx| {
                     if view.closing && view.panel_epoch == epoch {
                         view.reset_panel();
@@ -88,6 +72,7 @@ impl Dashboard {
                 ThemeMode::Light
             };
             preview_theme(mode, window, cx);
+            motion::preference(self.prefs.reduced_motion, cx);
         }
         if matches!(self.page, Page::Torrent) && self.torrent_magnet_pending {
             self.cancel_torrent_magnet(cx);
@@ -96,7 +81,12 @@ impl Dashboard {
         self.close_panel(cx);
     }
 
-    pub(super) fn panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn panel(
+        &self,
+        visibility: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (title, body) = match &self.page {
             Page::List => unreachable!("panel is only mounted for a form or confirmation"),
             Page::Add => ("添加下载", self.add_form(window, cx)),
@@ -123,7 +113,8 @@ impl Dashboard {
             .id("panel-surface")
             .debug_selector(|| "panel-surface".into())
             .absolute()
-            .right(px(12.))
+            .right(px(12. - 12. * (1. - visibility)))
+            .opacity(0.92 + 0.08 * visibility)
             .top(px(12.))
             .bottom(px(12.))
             .w(width)
@@ -145,44 +136,22 @@ impl Dashboard {
         } else {
             rgba(0x13203342)
         });
-        let backdrop = div().absolute().inset_0().occlude().child(shade);
-        let reduced = self.reduced(cx) || (!self.closing && self.panel_opened_at.is_none());
-        let closing = self.closing;
-        let exit_from = self.panel_exit_from;
-        let animation = move || {
-            if closing {
-                Animation::new(EXIT).with_easing(depart)
-            } else {
-                Animation::new(ENTER).with_easing(settle)
-            }
-        };
-        let body = if reduced {
-            row().absolute().inset_0().child(backdrop).child(surface)
-        } else {
-            row()
-                .absolute()
-                .inset_0()
-                .child(backdrop.with_animation(
-                    ("backdrop", self.panel_epoch * 2 + usize::from(closing)),
-                    animation(),
-                    move |el, t| el.opacity(if closing { exit_from * (1.0 - t) } else { t }),
-                ))
-                .child(surface.with_animation(
-                    ("panel-motion", self.panel_epoch * 2 + usize::from(closing)),
-                    animation(),
-                    move |el, t| {
-                        let visibility = if closing { exit_from * (1.0 - t) } else { t };
-                        el.right(px(12. - 22. * (1. - visibility)))
-                            .opacity(0.86 + 0.14 * visibility)
-                    },
-                ))
-        };
+        let backdrop = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .child(shade.opacity(visibility));
+        let body = row().absolute().inset_0().child(backdrop).child(surface);
         div()
             .id("fucha-panel")
             .absolute()
             .inset_0()
             .occlude()
             .key_context("FuchaPanel")
+            .when(self.closing, |el| {
+                el.capture_key_down(|_, _, cx| cx.stop_propagation())
+                    .capture_key_up(|_, _, cx| cx.stop_propagation())
+            })
             .track_focus(&self.panel_focus)
             .focus_trap("fucha-panel-trap", &self.panel_focus)
             .on_action(cx.listener(|view, _: &DismissPanel, window, cx| {
@@ -191,20 +160,5 @@ impl Dashboard {
             }))
             .child(body)
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn motion_starts_and_lands_without_overshoot() {
-        for f in [settle, depart] {
-            let samples = (0..=100).map(|i| f(i as f32 / 100.)).collect::<Vec<_>>();
-            assert_eq!(samples.first(), Some(&0.));
-            assert_eq!(samples.last(), Some(&1.));
-            assert!(samples.windows(2).all(|w| w[0] <= w[1]));
-        }
-        assert!(settle(0.25) > 0.5);
     }
 }

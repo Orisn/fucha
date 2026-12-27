@@ -43,26 +43,11 @@ const fn colorref(rgb: u32) -> u32 {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn sync(window: &Window, app_dark: bool) {
-    use gpui::WindowAppearance;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute},
-        UI::{
-            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
-        },
+pub(crate) fn high_contrast() -> bool {
+    use windows_sys::Win32::UI::{
+        Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+        WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
     };
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(native) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = native.hwnd.get() as HWND;
-
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -76,7 +61,31 @@ pub(crate) fn sync(window: &Window, app_dark: bool) {
             0,
         )
     } != 0;
-    let high_contrast = !known || contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
+    !known || contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn high_contrast() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn sync(window: &Window, app_dark: bool) {
+    use gpui::WindowAppearance;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute},
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(native) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = native.hwnd.get() as HWND;
+
+    let high_contrast = high_contrast();
     let native_dark = matches!(
         window.appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark

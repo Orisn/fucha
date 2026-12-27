@@ -41,15 +41,15 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Build
         run: |
-          cargo build -p mdm-app -p mdm-labserver -p mdm-cli -p mdm-nmhost
+          cargo build --locked -p mdm-app -p mdm-labserver -p mdm-cli -p mdm-nmhost
           if ($LASTEXITCODE) { throw "build $LASTEXITCODE" }
           # The torrent's progress window: a swarm of seeders and a tracker on this runner.
-          cargo build -p mdm-torrent --example swarm
+          cargo build --locked -p mdm-torrent --example swarm
           if ($LASTEXITCODE) { throw "swarm $LASTEXITCODE" }
 
       # The video's progress window: yt-dlp brings a lab server file in (pinned and checked).

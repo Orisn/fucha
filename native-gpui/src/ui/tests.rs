@@ -471,7 +471,12 @@ fn kit_progress_projects_real_value_and_unknown_total(cx: &mut TestAppContext) {
         task.downloaded = 250;
         task.size = Some(1_000);
         let check = |task: &Download, window: &mut Window, cx: &mut App| {
-            let progress = super::dashboard::download_progress(task, rgb(0x285c94).into(), cx);
+            let progress = super::dashboard::download_progress(
+                task,
+                rgb(0x285c94).into(),
+                0.04, // Painted lag is 4%; screen readers must still get the measured 25%.
+                cx,
+            );
             let mut node = Node::new(Role::ProgressIndicator);
             progress
                 .render(window, cx)
@@ -532,4 +537,129 @@ fn keyboard_can_open_row_menu_and_delete_keeps_confirmation(cx: &mut TestAppCont
         ));
         assert_eq!(v.list.downloads.len(), 7);
     });
+}
+
+#[gpui::test]
+fn interrupted_inspector_does_not_restart_or_unmount_another_page(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    let clock = cx.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        cx.background_executor().clone()
+    });
+    let frame = |cx: &mut VisualTestContext, ms: u64| {
+        clock.advance_clock(Duration::from_millis(ms));
+        cx.update(|w, cx| w.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.debug_bounds("panel-surface").unwrap().origin.x
+    };
+    click(cx, "add");
+    let entering = frame(cx, 60);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let leaving = frame(cx, 18);
+    assert!(leaving >= entering);
+    view.update_in(cx, |v, w, cx| v.open_panel(Page::Settings, w, cx));
+    cx.run_until_parked();
+    let returning = frame(cx, 12);
+    assert!(
+        returning <= leaving,
+        "reopened from current paint, not the outside edge"
+    );
+    frame(cx, 190);
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.page, Page::Settings) && !v.closing)
+    });
+    assert!(cx.debug_bounds("prefs-save").is_some());
+}
+
+#[gpui::test]
+fn action_feedback_never_delays_pause_resume_or_changes_filtered_tasks(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    let id = view.read_with(cx, |v, _| v.list.downloads[0].id);
+    for expected in [
+        Status::Stopped,
+        Status::Downloading,
+        Status::Stopped,
+        Status::Downloading,
+    ] {
+        click(cx, "toggle-1");
+        view.read_with(cx, |v, _| {
+            let d = v.list.downloads.iter().find(|d| d.id == id).unwrap();
+            assert_eq!(d.status, expected);
+            assert_eq!(v.list.downloads.len(), 7);
+        });
+    }
+    click(cx, "status-Complete");
+    click(cx, "all");
+    view.read_with(cx, |v, _| assert!(v.filter == Filter::All));
+}
+
+#[gpui::test]
+fn motion_preference_governs_real_kit_controls_and_releases_to_system(cx: &mut TestAppContext) {
+    let (_, cx) = mount(cx, Mode::Demo);
+    cx.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        motion::preference(true, cx);
+        assert!(cx.reduce_motion());
+        motion::preference(true, cx);
+        motion::preference(false, cx);
+        // Windows high contrast is deliberately stricter than the user's switch.
+        assert_eq!(cx.reduce_motion(), chrome::high_contrast());
+        cx.set_reduce_motion(true);
+        motion::preference(true, cx);
+        motion::preference(false, cx);
+        assert!(cx.reduce_motion(), "do not force animation over the OS");
+    });
+}
+
+#[gpui::test]
+fn long_virtual_queue_retains_identity_and_only_commands_the_clicked_download(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = mount(cx, Mode::Demo);
+    view.update_in(cx, |v, _, cx| {
+        let first = v.list.downloads[0].clone();
+        v.list.downloads = (1..=1500)
+            .map(|id| {
+                let mut d = first.clone();
+                d.id = id;
+                d.file = format!("fixture-{id:04}.zip");
+                d
+            })
+            .collect();
+        cx.set_reduce_motion(false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("toggle-1500").is_none(),
+        "offscreen row is not mounted"
+    );
+    click(cx, "toggle-1");
+    view.update_in(cx, |v, _, cx| {
+        assert_eq!(
+            v.list
+                .downloads
+                .iter()
+                .filter(|d| d.status == Status::Stopped)
+                .count(),
+            1
+        );
+        v.scroll.scroll_to_item(1499, ScrollStrategy::Top);
+        cx.notify()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("toggle-1").is_none());
+    click(cx, "toggle-1500");
+    view.update_in(cx, |v, w, cx| {
+        assert_eq!(v.list.downloads[1499].status, Status::Stopped);
+        set(&v.search, "fixture-1500", w, cx);
+        v.top();
+        cx.notify()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("toggle-1500").is_some());
+    assert!(cx.debug_bounds("toggle-1").is_none());
+    view.read_with(cx, |v, _| assert_eq!(v.list.downloads.len(), 1500));
 }

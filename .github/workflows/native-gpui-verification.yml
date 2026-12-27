@@ -1,0 +1,38 @@
+# Manual only: checks both native compositions on a disposable Windows runner.
+# No build is published, installed, signed or tagged; no release permissions or secrets.
+name: Fucha native GPUI verification
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check pinned toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          cargo --version
+      - name: Cache the exact graph before going offline
+        run: |
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          cargo fetch --locked --manifest-path native-gpui/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Format native sources
+        run: cargo fmt --manifest-path native-gpui/Cargo.toml --all --check
+      - name: Native preview tests (synthetic data)
+        run: cargo test --frozen --manifest-path native-gpui/Cargo.toml
+      - name: Native standalone and Edge handoff tests (synthetic data)
+        run: cargo test --frozen --manifest-path native-gpui/Cargo.toml --features standalone-distribution
+      - name: Packaged companion binary (owned protocol, isolated loopback fixtures)
+        run: cargo test --frozen -p mdm-core --features owned-distribution --bin fucha-owned-runtime
+      - name: Browser handoff fixture
+        run: node native-gpui/edge-handoff/test.mjs
+      - name: Verify both dependency locks
+        run: git diff --exit-code -- Cargo.lock native-gpui/Cargo.lock

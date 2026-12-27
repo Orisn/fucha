@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # rust-toolchain.toml picks stable with rustfmt and clippy.
+      # The repository pins the compiler, rustfmt and clippy.
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
@@ -63,8 +63,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Linux libraries
         if: runner.os == 'Linux'
@@ -88,17 +88,17 @@ jobs:
           git diff --exit-code -- i18n/en.tsv
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --locked --workspace --no-fail-fast
 
       # Safari's extension (macOS): its native half relays to the helper from inside the
       # sandbox Safari makes it run in. Safari itself isn't needed.
       - name: Safari extension's relay and helper, sandboxed
         if: runner.os == 'macOS'
         run: |
-          cargo build --release -p mdm-nmhost
+          cargo build --locked --release -p mdm-nmhost
           tools/safari/selftest.sh target/release/misterdownloadmanager-nmhost
 
   # A translator's reviewed rows (no "#, machine" line) must survive every pull request: no
